@@ -77,3 +77,27 @@ next, and the model assumes oldest first. That is why critical-path loses its ed
 nodes: its priorities can't reach modules that are still queued inside Lake. Two follow-ups:
 measure Lake's real queue order, and raise `J` (e.g. 256), which the model predicts gives
 the scheduler back its choice.
+
+## The J test (2 nodes, Lake job pool 256 vs 64)
+
+Prediction saved before the runs (`prediction_2nodes_J.json`): raising `J` from 64 to 256
+leaves fcfs unchanged and makes critical-path the best policy (782 s against 825 descendants,
+862 fcfs). All three J = 256 runs passed (instruction counts complete, both nodes up to date)
+and ran at the same host load (257–261), so they compare with each other directly.
+
+| policy | J = 64 measured | J = 256 measured | part-1 check (J = 256) |
+|---|---|---|---|
+| fcfs | 1208 s | 1015 s | +0.4 % |
+| descendants | 1033 s | 949 s | +1.0 % |
+| critical-path | 1012 s | **934 s** | +1.2 % |
+
+* **Ranking at J = 256 matches the prediction:** critical-path < descendants < fcfs. ✔
+* **Margins:** predicted 5.2 % (cp vs descendants) and 9.3 % (cp vs fcfs); measured 1.6 % and
+  8.0 %. The order is right but the cp/descendants gap is smaller than predicted, and both
+  are within noise of each other.
+* **Part 1 (dataflow + scheduling with measured durations) stays within 1.2 % on all three.**
+  Over 14 runs: max error 4.0 %.
+* **Not predicted:** fcfs also got faster with J = 256 (1208 → 1015 s), while the model said J
+  doesn't affect it. Most of this is host load: the J = 64 fcfs run had load 415 against ~260, and
+  its compile slowdown was 1.84 against 1.58. After dividing by each run's median slowdown, fcfs is
+  658 against 643 s (−2 %).
