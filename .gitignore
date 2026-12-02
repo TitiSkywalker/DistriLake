@@ -1,0 +1,6 @@
+work/
+target/
+results/
+.vscode/
+__pycache__/
+.run_experiment.frozen.sh
