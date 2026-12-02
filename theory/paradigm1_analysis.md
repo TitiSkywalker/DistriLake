@@ -30,9 +30,8 @@ batch of requests can arrive first and win all of them.
    is identical for N = 2, 3, 5, 9, 17 (1,551 s with measured a(v), 1,649 s with a = 1), and all
    modules land on one worker.
 2. **Real implementation, toy project** (7 modules, N = 5 on one host): all 7 granted to node 2.
-3. **Real implementation, NS + Euler, N = 3 (2 workers) on the VMs** (`results/p1/N3`): every
-   grant so far went to node 3 (VM n2), with up to 75 concurrent `lean` processes on it, while
-   node 2 sat idle. The final numbers are below.
+3. **Real implementation, NS + Euler, N = 3 (2 workers) on the VMs** (`results/p1/N3`): node 3
+   (VM n2) built **2,654 of 2,659 modules**, node 2 built 5. See below.
 
 ## Consequences for the doc's analysis
 
@@ -62,6 +61,38 @@ to most change:
 Option 3 is closest to "each node has `k` cores" in the setup. A worker with `k` cores asking
 for its `(k+1)`-th build is the natural place for FCFS to hand work to someone else.
 
-## Result of the real run (N = 3)
+## Result of the real run (N = 3, `results/p1/N3`)
 
-(filled in below when the run finishes)
+| | value |
+|---|---|
+| exit codes | manager 0, both workers 0; all 2,659 modules built, no failures |
+| modules built per worker | node 3: 2,654, node 2: 5 |
+| peak concurrent `lean` on node 3 | 75 (peak 21.4 GB of 32) |
+| node 2 | peak 5 concurrent, 2.0 GB, otherwise idle except for receiving pushes |
+| compile work `Σ w(v)` | 78,077 G instructions = 12,105 core-s (2,657 → 2,659 modules: the DAG now includes the 2 `ComparatorChallenges` modules, as the doc's "whole project" implies) |
+| makespan | 2,466 s (host load 260 → 526 during the run; wall time is logistics only) |
+| simulator replay, measured durations | 2,465 s (+0.0 %), and it also puts all modules on one worker |
+
+So the paradigm-1 model (FCFS + push, no limit) reproduces the real system exactly once compile
+durations are given, and the single-worker outcome is structural, not noise.
+
+Compile slowdown against the idle-node profile: median 7.0× (75 compiles share 8 cores, plus
+host load). One 8-core worker can't finish below `Σw / (8 cores)` = 1,513 s, so N = 3 gives the
+same result as one worker, as predicted.
+
+## Remedy 3 in the simulator (slots per worker)
+
+Same simulator, same profiled `w(v)`, `a(v)`, `s(v)`, `B` = 1 GB/s; a worker keeps at most `s`
+requests or builds outstanding and queues the rest locally:
+
+| N (workers) | no limit (paradigm 1) | slots = 8 | slots = 16 | bound |
+|---|---|---|---|---|
+| 2 (1) | 1,551 s | 1,544 s | 1,549 s | 1,475 s |
+| 3 (2) | 1,551 s | **830 s** | 971 s | 737 s |
+| 5 (4) | 1,551 s | **594 s** | 699 s | 500 s |
+| 9 (8) | 1,551 s | **559 s** | 700 s | 500 s |
+
+Speedup over one worker: 1.0× for all N without a limit; 1.9× / 2.6× / 2.8× with slots = 8
+(= `k`). Slots = 16 is worse than 8: a worker running more compiles than cores slows down the
+critical chain. **Prediction (untested on the real system):** paradigm 1 + "a worker has at
+most `k` builds outstanding" scales to within ~12–19 % of the bound.
