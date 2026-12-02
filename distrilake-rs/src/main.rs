@@ -1,10 +1,10 @@
 //! distrilake: distributed Lean builds, paradigm 1 of theory/formalization.md (centralized FCFS).
 //!
-//!   distrilake manager --listen ADDR --nodes N --root DIR [--events E.jsonl]
+//!   distrilake manager --listen ADDR --nodes N --root DIR [--events E.jsonl] [--reply-taken]
 //!   distrilake worker  --manager ADDR --node I --root DIR [--lean PATH] [--events E.jsonl] [--slots S]
 //!
-//! --slots is not part of paradigm 1 (default: no limit, as the doc specifies); see
-//! theory/paradigm1_analysis.md, remedy 3.
+//! --slots and --reply-taken are not part of paradigm 1 (default: off, as the doc specifies);
+//! together they are remedy 3 of theory/paradigm1_analysis.md.
 //!
 //! N nodes in total: node 1 is the manager, nodes 2..N are workers (I in 2..N). Every node
 //! needs the project sources at --root with its dependencies prebuilt under
@@ -45,6 +45,7 @@ fn main() -> Result<()> {
                 bail!("--nodes counts the manager too: need N >= 2");
             }
             manager::run(manager::Config {
+                reply_taken: args.iter().any(|a| a == "--reply-taken"),
                 listen: arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:8765".into()),
                 workers: n - 1,
                 modules: dag.modules.len(),

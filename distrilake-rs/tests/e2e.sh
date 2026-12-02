@@ -11,10 +11,10 @@ T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; [ -n "${KEEP:-}" ] ||
 MODS=$(cd $HERE/fixture && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
 
-run() {   # run N label [worker args...] -> 0 if the build succeeded
+run() {   # run N label [worker args...] -> 0 if the build succeeded (MGR_ARGS: manager flags)
   local N=$1 label=$2 port=$((23000 + RANDOM % 5000)); shift 2
   for i in $(seq 1 $N); do rm -rf $T/$label/n$i; mkdir -p $T/$label; cp -r $HERE/fixture $T/$label/n$i; done
-  $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl \
+  $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl ${MGR_ARGS:-} \
     2> $T/$label/manager.err &
   local mp=$!
   local ws=()
@@ -53,6 +53,11 @@ run 3 slots --slots 1 || { cat $T/slots/*.err; echo "slots: build failed"; exit 
 [ "$(grep -c '"ev":"done"' $T/slots/manager.jsonl)" = "$NMODS" ] || { echo "slots: wrong build count"; exit 1; }
 nb=$(grep '"granted":true' $T/slots/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l)
 echo "slots=1, N=3 ok: $NMODS modules built once, by $nb distinct workers"
+MGR_ARGS=--reply-taken run 3 taken --slots 1 || { cat $T/taken/*.err; echo "taken: build failed"; exit 1; }
+[ "$(grep -c '"ev":"done"' $T/taken/manager.jsonl)" = "$NMODS" ] || { echo "taken: wrong build count"; exit 1; }
+nt=$(cat $T/taken/n*.jsonl | grep -c '"ev":"taken"' || true)
+[ "$nt" -gt 0 ] || { echo "taken: no worker received a taken reply"; exit 1; }
+echo "slots=1 + reply-taken, N=3 ok: $NMODS built once, $nt taken replies, builders $(grep '"granted":true' $T/taken/manager.jsonl | grep -o '"node":[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
 
 # the outputs are a valid Lake build: lake accepts them without rebuilding (needs lake)
 LAKE=$(dirname $LEAN)/lake

@@ -25,6 +25,9 @@ enum Msg {
 }
 
 pub struct Config {
+    /// remedy 3 (not paradigm 1): answer a losing request with {"op":"taken","m"} so the
+    /// worker can free its slot at once; paradigm 1 ignores losing requests
+    pub reply_taken: bool,
     pub listen: String,
     pub workers: usize,
     pub modules: usize,
@@ -73,6 +76,9 @@ pub fn run(cfg: Config) -> Result<()> {
             Ok(Msg::Request { node, m }) => {
                 if owner.contains_key(&m) {
                     log(json!({"ev": "request", "m": m, "node": node, "granted": false}));
+                    if cfg.reply_taken {
+                        send(out.get_mut(&node).unwrap(), &json!({"op": "taken", "m": m}), None)?;
+                    }
                     continue;
                 }
                 owner.insert(m.clone(), node);

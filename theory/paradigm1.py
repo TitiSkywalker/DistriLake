@@ -90,8 +90,10 @@ def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=Tr
     def pump(n, t):
         while queue[n] and len(out[n]) < slots:
             m = queue[n].popleft()
-            if m in owner or m in have[n]:
-                continue                       # already granted elsewhere: skip
+            if m in have[n]:
+                continue                       # its bundle already arrived: skip
+            # (a worker can't see the manager's grants, so it may spend a slot on a module
+            #  another worker already owns: exactly what distrilake-rs does)
             out[n].add(m)
             push(t + lat, "request", (n, m))
 

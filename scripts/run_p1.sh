@@ -3,16 +3,17 @@
 #   N nodes: node 1 = manager on the store VM, nodes 2..N = workers on VMs n1..n(N-1).
 #   Cold start, clean builds; records the manager's events, each worker's events, memory
 #   samples, and per-node instruction totals.  Wall time is logistics only.
-# usage: [SLOTS=s] run_p1.sh OUTDIR N     (SLOTS unset = paradigm 1 as written; set = remedy 3)
+# usage: [SLOTS=s] [TAKEN=1] run_p1.sh OUTDIR N
+#   both unset = paradigm 1 as written; SLOTS + TAKEN = remedy 3 (theory/paradigm1_analysis.md)
 set -u
-OUT=$1; N=$2; W=$((N - 1)); SLOTS=${SLOTS:-}
+OUT=$1; N=$2; W=$((N - 1)); SLOTS=${SLOTS:-}; TAKEN=${TAKEN:-}
 D=/data/liguchan/Lean/DistriLake
 lx() { sg lxd -c "lxc $*"; }
 fail() { echo "FAIL: $*" | tee -a "$OUT/FAILED"; exit 1; }
 mkdir -p "$OUT"
 cp $D/distrilake-rs/target/release/distrilake $D/work/xfer/distrilake
 WORKERS=$(seq -f "n%g" 1 $W | tr '\n' ' ')
-echo "paradigm=1 nodes=$N workers=[$WORKERS] manager=store bandwidth=unlimited slots=${SLOTS:-none}" > $OUT/config
+echo "paradigm=1 nodes=$N workers=[$WORKERS] manager=store bandwidth=unlimited slots=${SLOTS:-none} reply_taken=${TAKEN:-0}" > $OUT/config
 pin() { lx config set "$1" limits.cpu="$2-$(( $2 + 7 ))"; }
 for i in 1 2 3 4 5 6 7 8; do pin n$i $(( 8 * i )); done; pin store 72
 for vm in base n1 n2 n3 n4 n5 n6 n7 n8; do
@@ -32,7 +33,7 @@ done
 uptime > $OUT/uptime_start
 # the manager runs in the foreground of its own lxc exec, held by a background job here
 lx exec store -- su ubuntu -c "'cd /srv/p1 && perf stat -x, -e instructions:u,instructions:k -o /srv/p1/manager.perf -- \
-  /xfer/distrilake manager --root /srv/p1 --nodes $N --listen 0.0.0.0:8766 --events /srv/p1/manager.jsonl \
+  /xfer/distrilake manager --root /srv/p1 --nodes $N --listen 0.0.0.0:8766 --events /srv/p1/manager.jsonl ${TAKEN:+--reply-taken} \
   > /srv/p1/manager.log 2>&1; echo manager rc=\$?'" > $OUT/manager.result 2>&1 &
 MGR=$!
 for t in $(seq 60); do lx exec store -- grep -q listening /srv/p1/manager.log 2>/dev/null && break; sleep 1; done

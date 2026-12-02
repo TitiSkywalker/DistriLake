@@ -28,6 +28,7 @@ use crate::workspace::Workspace;
 
 enum Msg {
     Build(String),
+    Taken(String),
     Bundle(String, Vec<u8>),
     Built(String, crate::workspace::Compiled),
     Finish(bool),
@@ -141,6 +142,12 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     ready(k, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
                 }
             }
+            Msg::Taken(m) => {
+                // remedy 3: another worker builds m; free the slot now (its bundle comes by push)
+                log(json!({"ev": "taken", "m": m}));
+                outstanding.remove(&m);
+                ready("", &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
+            }
             Msg::Finish(ok) => {
                 log(json!({"ev": "finish", "ok": ok, "have": have.len()}));
                 if !ok {
@@ -179,6 +186,7 @@ fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
             let m = h["m"].as_str().unwrap_or_default().to_string();
             match h["op"].as_str() {
                 Some("build") => tx.send(Msg::Build(m))?,
+                Some("taken") => tx.send(Msg::Taken(m))?,
                 Some("bundle") => tx.send(Msg::Bundle(m, read_frame(&mut r)?))?,
                 Some("finish") => {
                     tx.send(Msg::Finish(h["ok"].as_bool().unwrap_or(false)))?;

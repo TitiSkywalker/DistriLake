@@ -7,6 +7,8 @@
 //!   worker  -> manager  {"op":"done","m":v,"rc","instr"} + b(v)
 //!   manager -> worker   {"op":"bundle","m":v} + b(v)         pushed to every other worker
 //!   manager -> worker   {"op":"finish"}                      every module is built
+//!   manager -> worker   {"op":"taken","m":v}                 only with --reply-taken (remedy 3,
+//!                                                            not paradigm 1): v went to another worker
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
 //! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every
