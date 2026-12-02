@@ -1,7 +1,10 @@
 //! distrilake: distributed Lean builds, paradigm 1 of theory/formalization.md (centralized FCFS).
 //!
 //!   distrilake manager --listen ADDR --nodes N --root DIR [--events E.jsonl]
-//!   distrilake worker  --manager ADDR --node I --root DIR [--lean PATH] [--events E.jsonl]
+//!   distrilake worker  --manager ADDR --node I --root DIR [--lean PATH] [--events E.jsonl] [--slots S]
+//!
+//! --slots is not part of paradigm 1 (default: no limit, as the doc specifies); see
+//! theory/paradigm1_analysis.md, remedy 3.
 //!
 //! N nodes in total: node 1 is the manager, nodes 2..N are workers (I in 2..N). Every node
 //! needs the project sources at --root with its dependencies prebuilt under
@@ -53,7 +56,8 @@ fn main() -> Result<()> {
             if node < 2 {
                 bail!("worker ids are 2..N (node 1 is the manager)");
             }
-            worker::run(worker::Config { manager: need(&args, "--manager")?, node, events: arg(&args, "--events") }, dag, ws)
+            let slots = arg(&args, "--slots").map(|s| s.parse()).transpose()?;
+            worker::run(worker::Config { manager: need(&args, "--manager")?, node, events: arg(&args, "--events"), slots }, dag, ws)
         }
         _ => bail!("usage: distrilake manager|worker ... (see src/main.rs)"),
     }

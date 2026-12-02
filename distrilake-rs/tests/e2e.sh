@@ -11,8 +11,8 @@ T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; [ -n "${KEEP:-}" ] ||
 MODS=$(cd $HERE/fixture && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
 
-run() {   # run N label -> 0 if the build succeeded
-  local N=$1 label=$2 port=$((23000 + RANDOM % 5000))
+run() {   # run N label [worker args...] -> 0 if the build succeeded
+  local N=$1 label=$2 port=$((23000 + RANDOM % 5000)); shift 2
   for i in $(seq 1 $N); do rm -rf $T/$label/n$i; mkdir -p $T/$label; cp -r $HERE/fixture $T/$label/n$i; done
   $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl \
     2> $T/$label/manager.err &
@@ -20,7 +20,7 @@ run() {   # run N label -> 0 if the build succeeded
   local ws=()
   for i in $(seq 2 $N); do
     $BIN worker --root $T/$label/n$i --node $i --manager 127.0.0.1:$port --lean $LEAN \
-      --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
+      --events $T/$label/n$i.jsonl "$@" 2> $T/$label/n$i.err &
     ws+=($!)
   done
   local rc=0
@@ -46,6 +46,13 @@ for N in 2 3 5; do
   [ "$pushes" = $(( NMODS * (N - 2) )) ] || { echo "N=$N: $pushes pushes, want $(( NMODS * (N - 2) ))"; exit 1; }
   echo "N=$N ok: $NMODS modules built once, pushed to $((N - 2)) other workers each; builders: $(grep '"granted":true' $T/ok$N/manager.jsonl | grep -o '"node":[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
 done
+
+# remedy 3 (--slots 1, not paradigm 1): still every module built exactly once, and with one
+# slot per worker the second worker must get some modules
+run 3 slots --slots 1 || { cat $T/slots/*.err; echo "slots: build failed"; exit 1; }
+[ "$(grep -c '"ev":"done"' $T/slots/manager.jsonl)" = "$NMODS" ] || { echo "slots: wrong build count"; exit 1; }
+nb=$(grep '"granted":true' $T/slots/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l)
+echo "slots=1, N=3 ok: $NMODS modules built once, by $nb distinct workers"
 
 # the outputs are a valid Lake build: lake accepts them without rebuilding (needs lake)
 LAKE=$(dirname $LEAN)/lake

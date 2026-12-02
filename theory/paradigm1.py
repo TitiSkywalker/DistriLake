@@ -28,12 +28,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 from simulate import Dag, Node, PSQueue  # noqa: E402
 
 
-def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=True, slots=None):
+def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=True, slots=None,
+                release="reply"):
     """Return (makespan seconds, per-module (builder, start, end), stats).
     bandwidth in bytes/s per link (None = infinite); i = instructions/s per core.
     slots: None = the doc's paradigm 1 (no limit).  An integer s is remedy 3 of
     paradigm1_analysis.md: a worker keeps ready modules in a local queue (oldest first) and has
-    at most s requests or builds outstanding; a module granted to someone else frees the slot."""
+    at most s requests or builds outstanding; a module granted to someone else frees the slot:
+      release="reply": when the manager answers "lost" (one latency; needs a protocol change)
+      release="push":  when the module's bundle arrives by push (what distrilake-rs does now,
+                       since the doc's manager ignores losing requests)."""
     W = N - 1
     workers = list(range(W))
     have = [set() for _ in workers]
@@ -101,7 +105,7 @@ def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=Tr
         if kind == "request":
             n, m = p
             if m in owner:
-                if slots is not None:          # lost the race: the slot frees after the reply
+                if slots is not None and release == "reply":   # loser told at once
                     push(t + lat, "release", (n, m))
                 continue                       # FCFS: someone was first
             owner[m] = n
@@ -150,7 +154,12 @@ def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=Tr
                     if o != n:
                         flow(t, egress, dag.size.get(m, 0), ("push", m, o))
             else:
-                arrive(n, m, t)
+                if slots is not None and m in out[n]:   # lost the race: freed by the push
+                    out[n].discard(m)
+                    arrive(n, m, t)
+                    pump(n, t)
+                else:
+                    arrive(n, m, t)
     assert len(done) == len(dag.mods), f"{len(done)} of {len(dag.mods)} built"
     makespan = max(e for _, _, e in done.values())
     per_worker = [sum(1 for b, _, _ in done.values() if b == n) for n in workers]
@@ -168,6 +177,7 @@ def main():
     ap.add_argument("--par", action="store_true", help="use per-module parallelism a(v)")
     ap.add_argument("--latency-ms", type=float, default=0.25)
     ap.add_argument("--slots", type=int, default=0, help="0 = paradigm 1 as written; s = remedy 3")
+    ap.add_argument("--release", choices=("reply", "push"), default="push")
     a = ap.parse_args()
     sizes = None
     if a.sizes:
@@ -182,7 +192,8 @@ def main():
     print(f"{'N':>3s} {'workers':>7s} {'bound s':>8s} {'T s':>7s} {'speedup':>7s} {'over bound':>10s} {'peak conc':>9s}")
     for N in map(int, a.nodes.split(",")):
         T, _, st = simulate_p1(dag, N, cores=a.cores, i=i, bandwidth=a.bandwidth_GBps * 1e9 or None,
-                               lat=a.latency_ms / 1e3, use_par=a.par, slots=a.slots or None)
+                               lat=a.latency_ms / 1e3, use_par=a.par, slots=a.slots or None,
+                               release=a.release)
         lb = max(W / ((N - 1) * a.cores), L)
         print(f"{N:3d} {N-1:7d} {lb:8.0f} {T:7.0f} {W/T:7.1f} {T/lb-1:+10.1%} {max(st['peak_concurrent']):9d}")
 

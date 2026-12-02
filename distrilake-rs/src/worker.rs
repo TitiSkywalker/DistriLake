@@ -4,6 +4,12 @@
 //! bundles of all of v's imports, it requests v from the manager. When the manager grants v,
 //! the worker builds it at once (no local limit on concurrent builds) and sends b(v) back.
 //! Bundles of modules built elsewhere arrive pushed by the manager.
+//!
+//! Optional (not in paradigm 1, see theory/paradigm1_analysis.md, remedy 3): `slots = s`
+//! keeps at most s modules outstanding (requested and not yet present locally); further
+//! ready modules wait in a local FIFO. A request that lost the FCFS race frees its slot when
+//! the module's bundle arrives by push. Without `slots` the worker requests every ready
+//! module at once, exactly as the doc says.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -32,6 +38,8 @@ pub struct Config {
     pub manager: String,
     pub node: usize,
     pub events: Option<String>,
+    /// None = paradigm 1 as written (no limit)
+    pub slots: Option<usize>,
 }
 
 pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
@@ -59,18 +67,40 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let mut have: BTreeSet<String> = BTreeSet::new();
     let mut missing: BTreeMap<&str, usize> = dag.deps.iter().map(|(m, d)| (m.as_str(), d.len())).collect();
     let mut requested: BTreeSet<String> = BTreeSet::new();
+    // modules requested and not yet present here (only bounded when slots is set)
+    let mut outstanding: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = Default::default();
+    let slots = cfg.slots;
 
-    let request = |m: &str, w: &mut BufWriter<_>, requested: &mut BTreeSet<String>, log: &mut dyn FnMut(Value)| -> Result<()> {
-        if requested.insert(m.to_string()) {
+    // a module became ready locally: request it now, or queue it until a slot frees
+    let ready = |m: &str, w: &mut BufWriter<_>, requested: &mut BTreeSet<String>,
+                     outstanding: &mut BTreeSet<String>, queue: &mut std::collections::VecDeque<String>,
+                     have: &BTreeSet<String>, log: &mut dyn FnMut(Value)| -> Result<()> {
+        if m.is_empty() {
+            // pump only
+        } else if slots.is_some() {
+            queue.push_back(m.to_string());
+        } else if requested.insert(m.to_string()) {
             send(w, &json!({"op": "request", "m": m}), None)?;
             log(json!({"ev": "request", "m": m}));
+            return Ok(());
+        }
+        if let Some(s) = slots {
+            while outstanding.len() < s {
+                let Some(q) = queue.pop_front() else { break };
+                if have.contains(&q) || !requested.insert(q.clone()) {
+                    continue; // already built elsewhere and pushed here
+                }
+                outstanding.insert(q.clone());
+                send(w, &json!({"op": "request", "m": q}), None)?;
+                log(json!({"ev": "request", "m": q}));
+            }
         }
         Ok(())
     };
-    for (m, n) in &missing {
-        if *n == 0 {
-            request(m, &mut w, &mut requested, &mut log)?;
-        }
+    let roots: Vec<String> = missing.iter().filter(|(_, n)| **n == 0).map(|(m, _)| m.to_string()).collect();
+    for m in &roots {
+        ready(m, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
     }
 
     loop {
@@ -95,13 +125,21 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                                     "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
                 send(&mut w, &header, Some(&b))?;
                 if c.rc == 0 {
-                    arrived(&m, &dag, &mut have, &mut missing, &mut |k| request(k, &mut w, &mut requested, &mut log))?;
+                    let new = arrived(&m, &dag, &mut have, &mut missing);
+                    outstanding.remove(&m);
+                    for k in new.iter().map(String::as_str).chain([""]) {
+                        ready(k, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
+                    }
                 }
             }
             Msg::Bundle(m, b) => {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "bytes": b.len()}));
-                arrived(&m, &dag, &mut have, &mut missing, &mut |k| request(k, &mut w, &mut requested, &mut log))?;
+                let new = arrived(&m, &dag, &mut have, &mut missing);
+                outstanding.remove(&m); // if we had requested m, we lost the race: free the slot
+                for k in new.iter().map(String::as_str).chain([""]) {
+                    ready(k, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
+                }
             }
             Msg::Finish(ok) => {
                 log(json!({"ev": "finish", "ok": ok, "have": have.len()}));
@@ -118,25 +156,20 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     }
 }
 
-/// b(m) is now present locally: request every module whose imports are all present.
-fn arrived(
-    m: &str,
-    dag: &Dag,
-    have: &mut BTreeSet<String>,
-    missing: &mut BTreeMap<&str, usize>,
-    request: &mut dyn FnMut(&str) -> Result<()>,
-) -> Result<()> {
+/// b(m) is now present locally: return the modules whose imports are now all present.
+fn arrived(m: &str, dag: &Dag, have: &mut BTreeSet<String>, missing: &mut BTreeMap<&str, usize>) -> Vec<String> {
+    let mut ready = Vec::new();
     if !have.insert(m.to_string()) {
-        return Ok(());
+        return ready;
     }
     for k in &dag.kids[m] {
         let n = missing.get_mut(k.as_str()).unwrap();
         *n -= 1;
         if *n == 0 {
-            request(k)?;
+            ready.push(k.clone());
         }
     }
-    Ok(())
+    ready
 }
 
 fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
