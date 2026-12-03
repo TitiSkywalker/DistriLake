@@ -1,51 +1,60 @@
 # Running DistriLake on the local k3s cluster
 
 Nine LXD VMs: k3s server on `store` (`distrilake/role=manager`, 10.209.224.63),
-agents on `n1`–`n8` (`distrilake/role=worker`). Everything for the project runs in
-namespace `distrilake`.
+agents on `n1`–`n8` (`distrilake/role=worker`). Project pods run in namespace `distrilake`.
 
-## Image
+Setting up the environment and running a build are separate steps.
 
-`deploy/image/Dockerfile` builds a small image (182 MB): Ubuntu 24.04, `perf`
-(linux-tools 6.8.0-151), the `distrilake` binary, the project sources at `/project`
-and their DAG at `/project/dag.json`.
-The big read-only inputs stay on the node and are mounted:
+## Setup
 
-| Node path | In the pod | Mode |
-|---|---|---|
-| `/opt/elan` | `/opt/elan` | ro — the Lean toolchain (`.../bin/lean`) |
-| `/work/ns/.lake/packages` | `/opt/dl/packages` | ro — prebuilt dependency oleans (13 GB) |
-
-Inputs every node of a run must share (the hello rejects a mismatch):
-
-| Input | Where | Source |
-|---|---|---|
-| DAG | `/project/dag.json` | generated at image build (`distrilake dag`), 2,659 modules |
-| w(v) | `/inputs/costs.json` | mounted per run, e.g. a ConfigMap; no canonical file yet (a `distrilake costs` run will make it) |
-| token | `$DISTRILAKE_TOKEN` | optional, from a Secret |
-
-Node indices: workers are 2..N+1, peers 1..N, so an Indexed Job maps
-`--node $((JOB_COMPLETION_INDEX + 2))` (worker) or `+ 1` (peer).
-
-A pod copies `/project` into its writable workspace and symlinks
-`.lake/packages -> /opt/dl/packages` before starting a build. Build outputs land in
-an `emptyDir`, so every run starts cold.
-
-## Build and push
+**Image** — `deploy/image/Dockerfile`, built by `deploy/scripts/build-image.sh [REF]`:
+Ubuntu 24.04, the Lean toolchain (`/opt/elan/...`, `$LEAN` points at it) and the
+`distrilake` binary. Nothing project-specific: no sources, DAG or costs. 3.17 GB, almost
+all of it the toolchain; a Rust change rebuilds and pushes 1.6 MB.
 
 ```bash
-deploy/scripts/registry-setup.sh          # once: registry + registries.yaml on all nodes
-deploy/scripts/build-image.sh [REF]       # binary from REF (default HEAD), pushed as :<short sha>
+deploy/scripts/registry-setup.sh    # once: dev registry on store + mirror on every node
+deploy/scripts/build-image.sh       # binary from HEAD, pushed as :<short sha>
 ```
 
-`build-image.sh` builds in a throwaway worktree with its own target dir, so it never
-touches a checkout another session is editing. Tag the image explicitly with
-`TAG=dev build-image.sh` to avoid accumulating sha tags.
+The binary is built in a throwaway worktree with its own target dir, so a checkout being
+edited elsewhere is never touched.
 
-Registry: `10.209.224.63:5000`, plain HTTP, storage on `store:/var/lib/registry`.
+## Run
 
-## Note on measurements
+**1. Make the inputs beforehand**, on any machine with the project and the distrilake
+package (the host is fine; a stronger machine if `costs` measures a full build):
+
+```bash
+distrilake dag   --root PROJECT --out dag.json     # DAG from the import headers
+distrilake costs --root PROJECT [--out costs.json] # w(v); not written yet, DL-2 is adding it
+```
+
+**2. Stage a run onto every node** — `deploy/scripts/stage.sh RUN PROJECT DAG COSTS [NODES...]`:
+
+```
+/srv/distrilake/<RUN>/project/        sources; .lake/packages -> /srv/distrilake/packages
+/srv/distrilake/<RUN>/inputs/dag.json
+/srv/distrilake/<RUN>/inputs/costs.json
+```
+
+It rejects inputs whose module sets differ and ships the same bytes to every node, so the
+hello's DAG/cost fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
+dependency packages are linked once per node (hard links from `/work/ns`, or
+`/xfer/packages.tar`), not copied per run.
+
+**3. Start the pipeline** over the staged directory (one node's copy per pod, mounted from
+the node). Every node must get the same `--dag /srv/distrilake/<RUN>/inputs/dag.json` and
+`--costs /srv/distrilake/<RUN>/inputs/costs.json`; the token, if used, comes from a Secret
+as `$DISTRILAKE_TOKEN`.
+
+Node indices follow `theory/formalization.md`: workers are 2..N+1, peers 1..N, so an
+Indexed Job maps `--node $((JOB_COMPLETION_INDEX + 2))` (worker) or `+ 1` (peer).
+
+## Measurements
 
 Workers use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
-requests equal to limits gets exclusive cores 1–7. `kernel.perf_event_paranoid=-1`
-is persisted on all VMs. Bandwidth is not capped (`B` in the theory is unenforced).
+requests equal to limits gets exclusive cores 1–7. `kernel.perf_event_paranoid=-1` is
+persisted on all VMs, but the image does not ship `perf` — measured runs (`--measure`)
+need a node-level `perf` or a separate measuring image. Bandwidth is not capped (`B` in
+the theory is unenforced).
