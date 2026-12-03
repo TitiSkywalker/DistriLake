@@ -1,0 +1,7 @@
+# /etc/rancher/k3s/registries.yaml on every node: pull from the dev registry over plain HTTP.
+# Apply with deploy/scripts/registry-setup.sh; takes effect after `systemctl restart k3s`
+# (server, store) or `k3s-agent` (workers).
+mirrors:
+  "10.209.224.63:5000":
+    endpoint:
+      - "http://10.209.224.63:5000"
