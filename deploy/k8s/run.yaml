@@ -34,6 +34,7 @@ spec:
       containers:
         - name: manager
           image: ${IMAGE}
+          imagePullPolicy: Always   # a re-pushed tag (:dev) must not run stale
           command: [bash, -c]
           args:
             - |
@@ -90,10 +91,12 @@ spec:
       initContainers:
         - name: wait-for-manager  # don't start the worker until the manager listens
           image: ${IMAGE}
+          imagePullPolicy: Always   # a re-pushed tag (:dev) must not run stale
           command: [bash, -c, "until (exec 3<>/dev/tcp/dl-${RUN}/8765) 2>/dev/null; do sleep 1; done"]
       containers:
         - name: worker
           image: ${IMAGE}
+          imagePullPolicy: Always   # a re-pushed tag (:dev) must not run stale
           command: [bash, -c]
           args:
             - |

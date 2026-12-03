@@ -9,7 +9,8 @@
 #   usage: stage.sh RUN PROJECT_DIR PROJECT.dlake [NODES...]
 #     NODES default: store n1 n2 n3 n4 n5 n6 n7 n8
 #
-# Only the sources travel (tens of MB). The prebuilt dependency packages (13 GB) are shared,
+# Only the sources travel (tens of MB). The prebuilt dependency packages (13 GB), if the project
+# has any, are shared,
 # not copied per run: the first staging links them once into /srv/distrilake/packages, using
 # hard links from the node's /work/ns copy (or /xfer/packages.tar when a node has none).
 set -euo pipefail
@@ -36,6 +37,9 @@ print(f".dlake: {len(mods)} modules, costs {'measured' if d['has_costs'] else 'a
       f"fingerprint {d['fingerprint']}")
 EOF
 
+# the .dlake fingerprint covers .lake/packages, so link the shared packages only for a project
+# that has them (and was profiled with them)
+LINK=0; [ -d "$PROJ/.lake/packages" ] && LINK=1
 TAR=$D/work/xfer/stage-$RUN.tar
 echo "packing sources of $PROJ"
 tar -C "$PROJ" --exclude=./.lake/packages --exclude=./.lake/build --exclude=./.git -cf $TAR .
@@ -49,16 +53,18 @@ R=/srv/distrilake/$RUN
 rm -rf \$R && mkdir -p \$R/project \$R/inputs \$R/results
 tar -C \$R/project -xf /xfer/stage-$RUN.tar
 cp /xfer/stage-$RUN.inputs/project.dlake \$R/inputs/
-if [ ! -d /srv/distrilake/packages ]; then
-  if [ -d /work/ns/.lake/packages ]; then
-    cp -al /work/ns/.lake/packages /srv/distrilake/packages
-  else
-    mkdir -p /srv/distrilake/packages
-    tar -C /srv/distrilake/packages -xf /xfer/packages.tar --strip-components=1
+if [ $LINK = 1 ]; then
+  if [ ! -d /srv/distrilake/packages ]; then
+    if [ -d /work/ns/.lake/packages ]; then
+      cp -al /work/ns/.lake/packages /srv/distrilake/packages
+    else
+      mkdir -p /srv/distrilake/packages
+      tar -C /srv/distrilake/packages -xf /xfer/packages.tar --strip-components=1
+    fi
   fi
+  mkdir -p \$R/project/.lake
+  ln -sfn /srv/distrilake/packages \$R/project/.lake/packages
 fi
-mkdir -p \$R/project/.lake
-ln -sfn /srv/distrilake/packages \$R/project/.lake/packages
 printf '%s ' \$(sha256sum \$R/inputs/project.dlake | cut -c1-12)
 df -h / | tail -1 | awk '{print \$4 " free"}'
 EOF

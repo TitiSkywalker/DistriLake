@@ -40,16 +40,20 @@ It checks the `.dlake` (one positive cost per module) and ships the same bytes t
 node, so the hello fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
 dependency packages are linked once per node, not copied per run.
 
-**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--measure] [--keep]`:
+**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--measure] [--keep]`
+(PROTOCOL 1–4; WORKERS is the number of workers, or of peers for v4):
 
 Each pod copies the staged project into its scratch space, writes its `config.toml`
 (protocol, id, addresses, `lean_project`, `lean_dag`, `save_trace`) and runs
 `dlake build config.toml`. The merged trace of the whole run ends up on every node, and
-`run.sh` collects it into `results/k8s/<RUN>/`. Protocols v1–v3; v4 needs a peer manifest
-that does not exist yet.
+`run.sh` collects it into `results/k8s/<RUN>/` (the directory is recreated per run).
 
-Node indices: v1–v3 workers are 2..N+1, so an Indexed Job maps
-`id = $((JOB_COMPLETION_INDEX + 2))`.
+Protocols v1–v4. v4 (`run-v4.yaml`) has no manager: an Indexed Job with a headless Service
+and `subdomain` gives each peer the name `dl-<RUN>-peers-i.dl-<RUN>`, which is what every
+`worker_addr` entry is, so peers dial each other directly.
+
+Node indices: v1–v3 workers are `id = JOB_COMPLETION_INDEX + 2` (2..N+1); v4 peers are
+`id = JOB_COMPLETION_INDEX + 1` (1..N).
 
 ## Measurements
 
