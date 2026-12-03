@@ -15,5 +15,7 @@
   "user+kernel|par=True|N3": 4330,
   "user+kernel|par=True|N5": 2203,
   "user+kernel|par=True|N9": 1160
- }
+ },
+ "official": "user|par=False",
+ "note": "Designated before any plan-1 result was available: the official prediction is w(v) = user instructions, one core per compile, time = w/i (no CPU-time-derived parallelism). i only converts to seconds; speedups and the N=3:5:9 ratios don't depend on it."
 }

@@ -8,9 +8,10 @@ Nodes: N in total; node 1 is the manager (stores and pushes), nodes 2..N are W =
 * A worker requests v as soon as it holds b(u) for every import u of v.  Requests reach the
   manager after one-way latency `lat`; the first one to arrive wins (FCFS), the rest are
   ignored.  The winner starts `lean` at once: no limit on concurrent builds per worker.
-* A worker has k cores shared by its running compiles, each compile capped at its own
-  parallelism a(v) (water-filling).  formalization.md doesn't model a(v) yet; pass par=1 to
-  get the doc's model exactly (each compile one core, w(v)/i seconds when alone).
+* A worker has k cores shared by its running compiles.  Default (the doc's model): every
+  compile runs on one core, so it takes w(v)/i seconds when it has the core to itself.
+  use_par=True caps each compile at a measured parallelism a(v) instead; that needs CPU
+  time per module, which the paradigm-1 analysis does not use.
 * When v finishes: the builder holds b(v) at once; it uploads b(v) to the manager (worker
   uplink -> manager downlink), then the manager pushes b(v) to the other W-1 workers (manager
   uplink, shared by all pushes, then each worker's downlink).  Every link has bandwidth B and
@@ -31,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from simulate import Dag, Node, PSQueue  # noqa: E402
 
 
-def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=True, slots=1,
+def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=False, slots=1,
                 release="reply"):
     """Return (makespan seconds, per-module (builder, start, end), stats).
     bandwidth in bytes/s per link (None = infinite); i = instructions/s per core.
