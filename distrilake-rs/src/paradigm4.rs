@@ -1,4 +1,5 @@
-//! Paradigm 4 (theory/formalization.md): distributed weighted scheduling, no manager.
+//! Paradigm 4: Distributed Weighted Scheduling (theory/formalization.md). No manager; all of
+//! this paradigm is in this file.
 //!
 //! N workers, indices 1..N, fully connected (worker i dials every j < i). Each worker:
 //! * tracks the bundles it holds; v is ready once it holds b(u) for every import u of v;
@@ -31,10 +32,10 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::common::{arrived, connect};
 use crate::dag::Dag;
 use crate::proto::{bundle, read_frame, recv_header, send, unbundle};
 use crate::workspace::Workspace;
-use crate::worker::{arrived, connect};
 
 pub struct Config {
     /// this worker's index, 1..=N

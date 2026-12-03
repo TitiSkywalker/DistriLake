@@ -1,4 +1,5 @@
-//! The manager node of paradigms 1–3 (theory/formalization.md).
+//! The manager node shared by paradigms 1–3 (theory/formalization.md); the paradigm files
+//! (paradigm1.rs .. paradigm3.rs) choose its `Policy`.
 //!
 //! Keeps the global build state and decides who builds each module:
 //! * paradigms 1 and 2 (FCFS): the first request for v gets it; every later request for v is

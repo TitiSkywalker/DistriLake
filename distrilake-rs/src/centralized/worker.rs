@@ -1,4 +1,6 @@
-//! Worker nodes of paradigms 1–3 (theory/formalization.md), talking to the manager.
+//! The worker node shared by paradigms 1–3 (theory/formalization.md), talking to the manager;
+//! the paradigm files (paradigm1.rs .. paradigm3.rs) choose `n` and whether requests carry a
+//! workload.
 //!
 //! A worker holds the DAG and tracks which bundles it has locally. A module v is ready once the
 //! worker holds the bundles of all of v's imports; ready modules wait in a local FIFO. The worker
@@ -14,11 +16,12 @@ use std::io::{BufReader, BufWriter, LineWriter, Write};
 use std::net::TcpStream;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::common::{arrived, connect};
 use crate::dag::Dag;
 use crate::proto::{bundle, read_frame, recv_header, send, unbundle};
 use crate::workspace::Workspace;
@@ -187,22 +190,6 @@ fn request_more(
     Ok(())
 }
 
-/// b(m) is now present locally: return the modules whose imports are now all present.
-pub fn arrived(m: &str, dag: &Dag, have: &mut BTreeSet<String>, missing: &mut BTreeMap<&str, usize>) -> Vec<String> {
-    let mut ready = Vec::new();
-    if !have.insert(m.to_string()) {
-        return ready;
-    }
-    for k in &dag.kids[m] {
-        let n = missing.get_mut(k.as_str()).unwrap();
-        *n -= 1;
-        if *n == 0 {
-            ready.push(k.clone());
-        }
-    }
-    ready
-}
-
 fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
@@ -223,19 +210,4 @@ fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
     if let Err(e) = res {
         let _ = tx.send(Msg::Lost(format!("manager connection: {e:#}")));
     }
-}
-
-pub fn connect(addr: &str) -> Result<TcpStream> {
-    let mut last = None;
-    for attempt in 0..60u32 {
-        match TcpStream::connect(addr) {
-            Ok(s) => {
-                s.set_nodelay(true)?;
-                return Ok(s);
-            }
-            Err(e) => last = Some(e),
-        }
-        std::thread::sleep(Duration::from_millis((100u64 << attempt.min(4)).min(1000)));
-    }
-    bail!("{addr} unreachable: {}", last.unwrap())
 }

@@ -18,12 +18,15 @@
 //! Every node needs the project sources at --root with its dependencies prebuilt under
 //! .lake/packages; the DAG is read from the sources' import headers.
 
+mod centralized;
+mod common;
 mod dag;
-mod manager;
-mod peer;
+mod paradigm1;
+mod paradigm2;
+mod paradigm3;
+mod paradigm4;
 mod proto;
 mod workspace;
-mod worker;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +35,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn need(args: &[String], name: &str) -> Result<String> {
@@ -40,16 +45,24 @@ fn need(args: &[String], name: &str) -> Result<String> {
 }
 
 fn default_lean() -> PathBuf {
-    std::env::var_os("LEAN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("lean"))
+    std::env::var_os("LEAN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("lean"))
 }
 
 /// w(v) per module from a JSON object {module: instructions}; every module must have one.
 fn load_costs(path: &str, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {path}"))?)?;
-    let obj = v.as_object().context("costs file must be a JSON object {module: w(v)}")?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {path}"))?)?;
+    let obj = v
+        .as_object()
+        .context("costs file must be a JSON object {module: w(v)}")?;
     let mut out = BTreeMap::new();
     for m in &dag.modules {
-        let w = obj.get(m).and_then(|x| x.as_f64()).with_context(|| format!("{path}: no cost for {m}"))?;
+        let w = obj
+            .get(m)
+            .and_then(|x| x.as_f64())
+            .with_context(|| format!("{path}: no cost for {m}"))?;
         out.insert(m.clone(), w.round() as u64);
     }
     Ok(out)
@@ -58,7 +71,9 @@ fn load_costs(path: &str, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let root = PathBuf::from(need(&args, "--root")?);
-    let lean = arg(&args, "--lean").map(PathBuf::from).unwrap_or_else(default_lean);
+    let lean = arg(&args, "--lean")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_lean);
     let ws = workspace::Workspace::open(&root, &lean)?;
     let dag = dag::Dag::from_sources(Path::new(&ws.root), &ws.libs)?;
     let paradigm = |args: &[String]| -> Result<u32> {
@@ -68,6 +83,8 @@ fn main() -> Result<()> {
         }
         Ok(p)
     };
+    let events = arg(&args, "--events");
+    let n = || -> Result<usize> { Ok(arg(&args, "--n").map(|n| n.parse()).transpose()?.unwrap_or(8)) };
     match args.get(1).map(String::as_str) {
         Some("manager") => {
             let p = paradigm(&args)?;
@@ -75,17 +92,17 @@ fn main() -> Result<()> {
             if workers == 0 {
                 bail!("--workers must be at least 1");
             }
-            let policy = match p {
-                1 | 2 => manager::Policy::Fcfs,
-                _ => manager::Policy::Weighted(Duration::from_secs_f64(need(&args, "--t")?.parse()?)),
-            };
-            manager::run(manager::Config {
-                listen: arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:8765".into()),
-                workers,
-                modules: dag.modules.len(),
-                events: arg(&args, "--events").unwrap_or_else(|| "manager.jsonl".into()),
-                policy,
-            })
+            let listen = arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:8765".into());
+            let modules = dag.modules.len();
+            let events = events.unwrap_or_else(|| "manager.jsonl".into());
+            match p {
+                1 => paradigm1::manager(listen, workers, modules, events),
+                2 => paradigm2::manager(listen, workers, modules, events),
+                _ => {
+                    let t = Duration::from_secs_f64(need(&args, "--t")?.parse()?);
+                    paradigm3::manager(listen, workers, modules, events, t)
+                }
+            }
         }
         Some("worker") => {
             let p = paradigm(&args)?;
@@ -93,32 +110,26 @@ fn main() -> Result<()> {
             if node < 2 {
                 bail!("worker indices are 2..N+1 (node 1 is the manager)");
             }
-            let n = match p {
+            let manager = need(&args, "--manager")?;
+            match p {
                 1 => {
                     if arg(&args, "--n").is_some_and(|n| n != "1") {
                         bail!("paradigm 1 has n = 1");
                     }
-                    1
+                    paradigm1::worker(manager, node, events, dag, ws)
                 }
-                _ => arg(&args, "--n").map(|n| n.parse()).transpose()?.unwrap_or(8),
-            };
-            let costs = match p {
-                3 => Some(load_costs(&need(&args, "--costs")?, &dag)?),
-                _ => None,
-            };
-            worker::run(worker::Config { manager: need(&args, "--manager")?, node, events: arg(&args, "--events"), n, costs },
-                        dag, ws)
+                2 => paradigm2::worker(manager, node, n()?, events, dag, ws),
+                _ => {
+                    let costs = load_costs(&need(&args, "--costs")?, &dag)?;
+                    paradigm3::worker(manager, node, n()?, costs, events, dag, ws)
+                }
+            }
         }
         Some("peer") => {
             let peers: Vec<String> = need(&args, "--peers")?.split(',').map(str::to_string).collect();
             let costs = load_costs(&need(&args, "--costs")?, &dag)?;
-            peer::run(peer::Config {
-                node: need(&args, "--node")?.parse()?,
-                peers,
-                n: arg(&args, "--n").map(|n| n.parse()).transpose()?.unwrap_or(8),
-                costs,
-                events: arg(&args, "--events"),
-            }, dag, ws)
+            let node = need(&args, "--node")?.parse()?;
+            paradigm4::run(paradigm4::Config { node, peers, n: n()?, costs, events }, dag, ws)
         }
         _ => bail!("usage: distrilake manager|worker|peer ... (see src/main.rs)"),
     }

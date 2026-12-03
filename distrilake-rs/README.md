@@ -37,12 +37,20 @@ distrilake peer --root DIR --node I --peers ADDR1,...,ADDRN --costs COSTS.json [
 
 | file | role |
 |---|---|
+| `paradigm1.rs` | Paradigm 1: n = 1, FCFS manager |
+| `paradigm2.rs` | Paradigm 2: `n` places, FCFS manager |
+| `paradigm3.rs` | Paradigm 3: `n` places + workload, weighted manager with timeout `t` |
+| `paradigm4.rs` | Paradigm 4: the whole distributed protocol (full mesh, votes, decisions, broadcasts) |
+| `centralized/manager.rs` | manager shared by paradigms 1–3 (FCFS or weighted `Policy`, refusals, pushes) |
+| `centralized/worker.rs` | worker shared by paradigms 1–3 (`n` places, requests with optional workload, builds) |
+| `common.rs` | readiness tracking and connecting, used by every paradigm |
 | `dag.rs` | `G = (V, E)` from import headers; lakefile.toml libraries |
 | `workspace.rs` | how a node calls `lean` (LEAN_PATH, per-library `leanOptions`, Lake's output layout) |
-| `manager.rs` | paradigms 1–3: FCFS or weighted grants, refusals, pushes |
-| `worker.rs` | paradigms 1–3: local bundle state, `n` places, requests with workload, builds |
-| `peer.rs` | paradigm 4: full mesh, one vote per worker per module, decisions, broadcasts |
 | `proto.rs` | wire format, bundle packing |
+| `main.rs` | command line; dispatches to the paradigm files |
+
+Each `paradigmK.rs` starts with that paradigm's rules from the doc. Paradigms 1–3 differ only in the
+settings they pass to the shared centralized manager and worker.
 
 **Note:** nodes call `lean` directly, not Lake, so no Lake `.trace` files are written and
 `lake build` would not treat the outputs as up to date. The `.olean`/`.ilean`/`.c` files are
