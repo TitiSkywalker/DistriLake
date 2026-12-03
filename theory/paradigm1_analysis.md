@@ -96,3 +96,28 @@ Speedup over one worker: 1.0× for all N without a limit; 1.9× / 2.6× / 2.8× 
 (= `k`). Slots = 16 is worse than 8: a worker running more compiles than cores slows down the
 critical chain. **Prediction (untested on the real system):** paradigm 1 + "a worker has at
 most `k` builds outstanding" scales to within ~12–19 % of the bound.
+
+## Paradigm 1 as revised (one request per worker + explicit refusal), N = 3 / 5 / 9
+
+Predictions recorded before the runs (`prediction_plan1.json`, commit 71c067b; "official" =
+w(v) = user instructions, one core per compile, i = 6.45 G/s, B = 1 GB/s):
+
+| N (workers) | modules per worker | workers busy | makespan | predicted | measured / predicted |
+|---|---|---|---|---|---|
+| 3 (2) | 1,348 / 1,311 | 100 % | 4,237 s | 5,576 s | 0.76 |
+| 5 (4) | 690 / 683 / 643 / 643 | 98 % | 2,076 s | 2,830 s | 0.73 |
+| 9 (8) | 310–356 each | 94 % | 1,176 s | 1,476 s | 0.80 |
+
+All runs: every module built exactly once, all nodes rc = 0.
+
+**Speedups (load-independent check):** N = 3 → 5: measured 2.04×, predicted 1.97×. N = 3 → 9:
+measured 3.60×, predicted 3.78×. The work splits evenly and every worker stays busy, as the model
+says.
+
+**The constant 0.73–0.80 factor** comes from the time conversion, not the protocol: a compile
+uses ~1.2–1.3 cores on average (parallel proof elaboration), so it finishes faster than `w(v)/i`.
+The factor is the same at every N (one compile per worker everywhere), so ratios are unaffected.
+See `docs/IDEAS.md` (work/span).
+
+**Host load** was ~265 for N = 3 and 5 and ~17 for N = 9 (the other job had stopped), yet all three
+land at 0.73–0.80. With one compile per 8-core worker, a compile is barely affected by host load.
