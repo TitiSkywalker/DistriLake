@@ -13,11 +13,11 @@ The DAG itself can be parsed from the `import` header of each module.
 If we have a full build or profile beforehand, then the costs `w(v)` and `s(v)` are known.
 
 ## Paradigm 1: Centralized Single FCFS
-This paradigm is centralized: node 1 (manager node) keeps global build results, and node 2-N (worker nodes) compile the modules. Initially, each worker is assigned with the DAG. Workers constantly monitor which bundles they have locally, and compare it with each module's dependencies. Whenever a worker discovers that it has all module `v`'s dependency bundles, `v` becomes ready on that worker. Each worker sends at most one request to the manager at a time: it requests its oldest ready module, and only sends the next request once the previous one is resolved.
+This paradigm is centralized: node 1 (the manager node) keeps the global build state, and nodes 2 to N+1 (the worker nodes) compile the modules. Initially, each worker is given the DAG. Workers constantly monitor which bundles they have locally, and compare them with each module's dependencies. Whenever a worker discovers that it has all module `v`'s dependency bundles, `v` becomes ready on that worker. Each worker sends at most one request to the manager at a time: it requests its oldest ready module, and only sends the next request once the previous one is resolved.
 
 The manager node has a coordinator with all global information. When multiple requests arrive from different worker nodes for module `v`, it assigns the job to the first node with the request. This is the first-come-first-serve (FCFS) policy. Every later request for `v` is explicitly refused, so the refused worker can request its next ready module.
 
-After a node gains permission from manager node, it starts building module `v` immediately; its request is resolved when the build finishes. When it finishes, it sends `b(v)` to the manager node over the network. The manager then sends `b(v)` to all other nodes, so that each node has a full copy of the built project.
+After a worker gains permission from the manager node, it starts building module `v` immediately; its request is resolved when the build finishes. When it finishes, it sends `b(v)` to the manager node over the network. The manager then sends `b(v)` to all other workers, so that every worker has a full copy of the built project.
 
 ### Experiment
 Run with `N=8(+1)`, `k=8`, `B=1GB/s` on NavierStokes and Euler:
@@ -33,14 +33,16 @@ Run with `N=8(+1)`, `k=8`, `n=8`, `B=1GB/s` on NavierStokes and Euler:
 TODO
 
 ## Paradigm 3: Centralized Weighted Scheduling
-In the previous paradigm, each worker has no idea about the compilation cost for each module. In this case, some workers might hold `n` light modules, while other workers hold `n` heavy modules. To balance the load for each module, we use `w(v)` as a proxy for compilation workload. The worker has at most `n` jobs locally, and it maintains the total cost `sum(w(v))` of all its running jobs `v`. This number is attached to each request. As in paradigm 2, the worker sends a request only while its running jobs plus its open requests number fewer than `n`; a refused request is closed and frees its place.
+In the previous paradigm, each worker has no idea about the compilation cost for each module. In this case, some workers might hold `n` light modules, while other workers hold `n` heavy modules. To balance the load across workers, we use `w(v)` as a proxy for compilation workload. The worker has at most `n` jobs locally, and it maintains the total cost `sum(w(v))` of all its running jobs `v`. This number is attached to each request. As in paradigm 2, the worker sends a request only while its running jobs plus its open requests number fewer than `n`; a refused request is closed and frees its place.
 
-At this time, the scheduling policy is not FCFS anymore. The manager has to wait for multiple candidates before deciding which one is the most suitable. A naive implementation would be waiting for all requests for module `v`, but this will get stuck if one worker runs large jobs and never sends a request for a long time.
+The scheduling policy is therefore no longer FCFS. The manager has to wait for multiple candidates before deciding which one is the most suitable. A naive implementation would be waiting for all requests for module `v`, but this will get stuck if one worker runs large jobs and never sends a request for a long time.
 
-To avoid getting stuck, we use a timeout threshold `t`: after the first request for `v` arrives, the manager waits at most `t` for other requests. Then it assigns the job to the requesting worker with the least workload `sum(w(v))`, and explicitly refuses the others.
+To avoid getting stuck, we use a timeout threshold `t`: after the first request for `v` arrives, the manager waits at most `t` for other requests, and decides earlier if every worker has already requested `v`. Then it assigns the job to the requesting worker with the least workload `sum(w(v))` (if two workers have the same workload, the one with the smaller index wins), and explicitly refuses the others. Any later request for `v` is refused too.
 
 ### Experiment
 Run with `N=8(+1)`, `k=8`, `n=8`, `t=0.1s`, `B=1GB/s` on NavierStokes and Euler:
+
+TODO
 
 ## Paradigm 4: Distributed Weighted Scheduling
 All previous paradigms depend on a manager server to coordinate, collect and distribute bundles. As the number of workers increases, this node might become the communication bottleneck. Moreover, this node does not contribute to compilation progress. In this paradigm, we remove the manager node to make the system fully distributed.
@@ -49,9 +51,13 @@ The paradigm works in a competing fashion. Every worker can communicate with eve
 
 When a worker receives a request from another worker, it must decide whether to compete for the job or give it up. It competes only if it holds the bundles of all of `v`'s imports and its running jobs plus its open requests number fewer than `n`; it then broadcasts its own request with its `sum(w(v))`. Otherwise it broadcasts "give up". All workers do this at the same time. Each worker sends exactly one message per module: either a request or a give-up.
 
-Each worker waits until it has received every other worker's message for `v`. Then the winner is determined the same way on every worker: the worker with the least `sum(w(v))` gets the job, and if workers `i` and `j` have the same workload, the one with the smaller index wins. All workers compare the `sum(w(v))` attached to the requests, not the current workload, which may change at any time. A worker's request is open from when it is sent until the round is decided; a losing request is then closed. When the winner finishes the job, it broadcasts the bundle to all other workers. We assume no worker fails; a crashed worker would block every round it has not answered.
+Each worker waits until it has received every other worker's message for `v`. Then the winner is determined the same way on every worker: the worker with the least `sum(w(v))` gets the job, and if workers `i` and `j` have the same workload, the one with the smaller index wins. All workers compare the `sum(w(v))` attached to the requests, not the current workload, which may change at any time. A worker's request is open from when it is sent until the round is decided; a losing request is then closed. When the winner finishes the job, it broadcasts the bundle to all other workers. If every worker gives up (for example, nobody has a free place at that moment), the round decides nothing, and `v` is requested again in a new round by the first worker that has `v` ready and a free place. We assume no worker fails; a crashed worker would block every round it has not answered.
 
 At the start every worker reports `sum(w(v))=0`, so ties are broken by index and the lowest-index workers win the first modules. This is bounded: a worker counts its open requests against `n`, so it can win at most `n` modules at once, and the rest go to other workers. After the first rounds the workloads differ and the load balances.
 
+The build ends when every worker holds every bundle: each worker announces this to all others once it does, and stops when it has received the same announcement from every other worker.
+
 ### Experiment
 Run with `N=8`, `k=8`, `n=8`, `B=1GB/s` on NavierStokes and Euler:
+
+TODO
