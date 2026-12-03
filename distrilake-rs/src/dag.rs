@@ -1,12 +1,16 @@
-//! The module DAG G = (V, E), read from each file's `import` header (no build needed).
+//! The module DAG G = (V, E), an input of the system (`--dag DAG.json`).
 //!
 //! An edge (u, v) means v imports u. Only modules of the project's own libraries are
 //! vertices; imports of dependencies (Mathlib, ...) are prebuilt on every node.
+//!
+//! DAG.json maps every module to its imports: `{"A.B": ["A.C", ...], ...}`; the form
+//! `{"A.B": {"deps": [...]}, ...}` (other keys ignored) is accepted too. `distrilake dag`
+//! writes this file from the sources' `import` headers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 pub struct Dag {
     pub modules: Vec<String>,
@@ -48,6 +52,66 @@ fn header_imports(src: &str) -> Vec<String> {
 }
 
 impl Dag {
+    /// Read DAG.json (see the module doc) and check that it is a DAG over `modules` whose
+    /// sources exist under `root`.
+    pub fn load(path: &Path, root: &Path) -> Result<Dag> {
+        let text =
+            std::fs::read(path).with_context(|| format!("reading DAG {}", path.display()))?;
+        let v: serde_json::Value = serde_json::from_slice(&text)
+            .with_context(|| format!("{}: not JSON", path.display()))?;
+        let obj = v.as_object().with_context(|| {
+            format!(
+                "{}: must be an object {{module: [imports]}}",
+                path.display()
+            )
+        })?;
+        let mut deps = BTreeMap::new();
+        for (m, d) in obj {
+            let list = match d {
+                serde_json::Value::Object(o) => o.get("deps").unwrap_or(&serde_json::Value::Null),
+                other => other,
+            };
+            let list = list
+                .as_array()
+                .with_context(|| format!("{}: imports of {m} must be a list", path.display()))?;
+            let mut ds = BTreeSet::new();
+            for x in list {
+                let x = x.as_str().with_context(|| {
+                    format!("{}: import of {m} is not a string", path.display())
+                })?;
+                ensure!(x != m, "{}: {m} imports itself", path.display());
+                ds.insert(x.to_string());
+            }
+            deps.insert(m.clone(), ds.into_iter().collect());
+        }
+        ensure!(!deps.is_empty(), "{}: no modules", path.display());
+        let dag = Dag::new(deps)?;
+        for m in &dag.modules {
+            let src = root.join(format!("{}.lean", m.replace('.', "/")));
+            ensure!(
+                src.is_file(),
+                "{m} is in the DAG but {} is missing",
+                src.display()
+            );
+        }
+        Ok(dag)
+    }
+
+    /// The DAG as canonical JSON (sorted modules, sorted imports).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.deps
+                .iter()
+                .map(|(m, d)| (m.clone(), serde_json::json!(d)))
+                .collect(),
+        )
+    }
+
+    /// Fingerprint of G: every node must use the same DAG (checked in the hello).
+    pub fn fingerprint(&self) -> String {
+        fingerprint(self.to_json().to_string().as_bytes())
+    }
+
     /// Modules = `<lib>.lean` and every `.lean` under `<lib>/`, for each library.
     pub fn from_sources(root: &Path, libs: &[String]) -> Result<Dag> {
         let mut files = BTreeMap::new();
@@ -61,39 +125,65 @@ impl Dag {
                 walk(&dir, &mut |p| {
                     if p.extension().is_some_and(|e| e == "lean") {
                         let rel = p.strip_prefix(root).unwrap().with_extension("");
-                        let name = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(".");
+                        let name = rel
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(".");
                         files.insert(name, p.to_path_buf());
                     }
                 })?;
             }
         }
         if files.is_empty() {
-            bail!("no modules found for libraries {libs:?} under {}", root.display());
+            bail!(
+                "no modules found for libraries {libs:?} under {}",
+                root.display()
+            );
         }
         let mut deps = BTreeMap::new();
         for (m, p) in &files {
-            let src = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            let ds: BTreeSet<String> = header_imports(&src).into_iter().filter(|d| files.contains_key(d)).collect();
+            let src =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let ds: BTreeSet<String> = header_imports(&src)
+                .into_iter()
+                .filter(|d| files.contains_key(d))
+                .collect();
             deps.insert(m.clone(), ds.into_iter().collect());
         }
         Dag::new(deps)
     }
 
     pub fn new(deps: BTreeMap<String, Vec<String>>) -> Result<Dag> {
-        let mut kids: BTreeMap<String, Vec<String>> = deps.keys().map(|m| (m.clone(), vec![])).collect();
+        let mut kids: BTreeMap<String, Vec<String>> =
+            deps.keys().map(|m| (m.clone(), vec![])).collect();
         for (m, ds) in &deps {
             for d in ds {
-                kids.get_mut(d).with_context(|| format!("{m} imports unknown module {d}"))?.push(m.clone());
+                kids.get_mut(d)
+                    .with_context(|| format!("{m} imports unknown module {d}"))?
+                    .push(m.clone());
             }
         }
-        let dag = Dag { modules: deps.keys().cloned().collect(), deps, kids };
+        let dag = Dag {
+            modules: deps.keys().cloned().collect(),
+            deps,
+            kids,
+        };
         dag.check_acyclic()?;
         Ok(dag)
     }
 
     fn check_acyclic(&self) -> Result<()> {
-        let mut left: BTreeMap<&str, usize> = self.deps.iter().map(|(m, d)| (m.as_str(), d.len())).collect();
-        let mut stack: Vec<&str> = left.iter().filter(|(_, n)| **n == 0).map(|(m, _)| *m).collect();
+        let mut left: BTreeMap<&str, usize> = self
+            .deps
+            .iter()
+            .map(|(m, d)| (m.as_str(), d.len()))
+            .collect();
+        let mut stack: Vec<&str> = left
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(m, _)| *m)
+            .collect();
         let mut seen = 0;
         while let Some(m) = stack.pop() {
             seen += 1;
@@ -110,6 +200,16 @@ impl Dag {
         }
         Ok(())
     }
+}
+
+/// FNV-1a 64-bit, hex: a stable fingerprint (not a security hash) to catch mismatched inputs.
+pub fn fingerprint(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
@@ -132,6 +232,33 @@ mod tests {
     fn header_stops_at_first_command() {
         let src = "/- doc\n -/\nmodule\n\npublic import A.B\nimport all C\n-- c\nimport D\nopen X\nimport E\n";
         assert_eq!(header_imports(src), vec!["A.B", "C", "D"]);
+    }
+
+    #[test]
+    fn load_accepts_both_forms_and_checks_sources() {
+        let d = std::env::temp_dir().join(format!("dl-dag-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("P")).unwrap();
+        std::fs::write(d.join("P.lean"), "import P.A\n").unwrap();
+        std::fs::write(d.join("P/A.lean"), "").unwrap();
+        let flat = d.join("flat.json");
+        std::fs::write(&flat, r#"{"P": ["P.A"], "P.A": []}"#).unwrap();
+        let nested = d.join("nested.json");
+        std::fs::write(
+            &nested,
+            r#"{"P": {"deps": ["P.A"], "seconds": 1}, "P.A": {"deps": []}}"#,
+        )
+        .unwrap();
+        let a = Dag::load(&flat, &d).unwrap();
+        let b = Dag::load(&nested, &d).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.deps["P"], vec!["P.A"]);
+        let unknown = d.join("unknown.json");
+        std::fs::write(&unknown, r#"{"P": ["Q"]}"#).unwrap();
+        assert!(Dag::load(&unknown, &d).is_err());
+        let nosrc = d.join("nosrc.json");
+        std::fs::write(&nosrc, r#"{"P.Z": []}"#).unwrap();
+        assert!(Dag::load(&nosrc, &d).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

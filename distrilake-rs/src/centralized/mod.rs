@@ -6,3 +6,17 @@
 
 pub mod manager;
 pub mod worker;
+
+use crate::dag::Dag;
+use crate::proto::Hello;
+use crate::workspace::Workspace;
+
+/// What every worker of paradigms 1-3 needs besides its paradigm settings (`n`, costs).
+pub struct Inputs {
+    pub manager: String,
+    pub node: usize,
+    pub events: Option<String>,
+    pub dag: Dag,
+    pub ws: Workspace,
+    pub hello: Hello,
+}

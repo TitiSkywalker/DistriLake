@@ -1,7 +1,7 @@
 #!/bin/bash
 # End-to-end with real lean on tests/fixture (7 modules) and tests/wide (18), one host, every paradigm of
-# theory/formalization.md. Each run is checked against the doc's rules from its event logs
-# (tests/check_rules.py), not just "it finished".
+# theory/formalization.md. Inputs per run: the project, its DAG (`distrilake dag`) and w(v). Each run
+# is checked against the doc's rules from its event logs (tests/check_rules.py), not just "it finished".
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=$HERE/../target/release/distrilake
@@ -12,6 +12,7 @@ T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; [ -n "${KEEP:-}" ] ||
 MODS=$(cd $FIXTURE && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
 # w(v) for paradigms 3 and 4: any positive numbers work; make Toy.D heavy
+DAG=$T/dag.json; $BIN dag --root $FIXTURE --out $DAG
 COSTS=$T/costs.json
 echo "$MODS" | $PY -c 'import json,sys; print(json.dumps({m: (50 if m=="Toy.D" else 10) for m in sys.stdin.read().split()}))' > $COSTS
 
@@ -22,11 +23,11 @@ copies() {   # copies label count
 central() {   # central label paradigm workers [n] [t]  -> 0 if the build succeeded
   local label=$1 p=$2 W=$3 n=${4:-} t=${5:-0.1} port=$((23000 + RANDOM % 5000))
   copies $label $((W + 1))
-  $BIN manager --paradigm $p --root $T/$label/n1 --workers $W --listen 127.0.0.1:$port \
-    --events $T/$label/manager.jsonl --t $t 2> $T/$label/manager.err &
+  $BIN manager --paradigm $p --root $T/$label/n1 --dag $DAG --costs $COSTS --workers $W \
+    --listen 127.0.0.1:$port --events $T/$label/manager.jsonl --t $t 2> $T/$label/manager.err &
   local mp=$! ws=()
   for i in $(seq 2 $((W + 1))); do
-    $BIN worker --paradigm $p --root $T/$label/n$i --node $i --manager 127.0.0.1:$port --lean $LEAN \
+    $BIN worker --paradigm $p --root $T/$label/n$i --dag $DAG --node $i --manager 127.0.0.1:$port --lean $LEAN \
       ${n:+--n $n} --costs $COSTS --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
     ws+=($!)
   done
@@ -41,7 +42,7 @@ peers() {   # peers label workers n  -> 0 if the build succeeded
   copies $label $W
   for i in $(seq 1 $W); do addrs="$addrs${addrs:+,}127.0.0.1:$((base + i))"; done
   for i in $(seq 1 $W); do
-    $BIN peer --root $T/$label/n$i --node $i --peers $addrs --n $n --costs $COSTS --lean $LEAN \
+    $BIN peer --root $T/$label/n$i --dag $DAG --node $i --peers $addrs --n $n --costs $COSTS --lean $LEAN \
       --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
     ps+=($!)
   done
@@ -73,6 +74,7 @@ for W in 1 2 4; do ok_or_die peers p4_w$W $W 3; same_outputs p4_w$W 1 $W; check 
 FIXTURE=$HERE/wide
 MODS=$(cd $FIXTURE && find Wide Wide.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
+DAG=$T/wdag.json; $BIN dag --root $FIXTURE --out $DAG
 COSTS=$T/wcosts.json
 echo "$MODS" | $PY -c 'import json,sys; ms=sys.stdin.read().split(); print(json.dumps({m: 10 + 7 * i for i, m in enumerate(ms)}))' > $COSTS
 spread() {   # spread label kind  -> at least 2 distinct builders
@@ -90,7 +92,32 @@ ok_or_die peers w4 4 3; same_outputs w4 1 4; check p4 $T/w4 $NMODS 3 $COSTS; spr
 mkdir -p $T/broken; cp -r $HERE/fixture $T/broken/fixture
 echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $T/broken/fixture/Toy/C.lean
 FIXTURE=$T/broken/fixture
+DAG=$T/dag.json; COSTS=$T/costs.json
 if central bad 1 2; then echo "broken build reported success"; exit 1; fi
 grep -q 'Toy.C failed' $T/bad/manager.err || { cat $T/bad/manager.err; echo "failure not reported"; exit 1; }
 echo "failing module: build stops with an error naming Toy.C"
+
+# inputs: the DAG is required, and nodes with a different DAG or the wrong token are refused
+FIXTURE=$HERE/fixture
+if $BIN worker --paradigm 1 --root $FIXTURE --node 2 --manager 127.0.0.1:1 --costs $COSTS 2> $T/nodag.err; then
+  echo "worker ran without --dag"; exit 1; fi
+grep -q 'missing --dag' $T/nodag.err || { cat $T/nodag.err; echo "missing --dag not reported"; exit 1; }
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["Toy.F"]=[]; json.dump(d,open(sys.argv[2],"w"))' $DAG $T/otherdag.json
+mkdir -p $T/auth; cp -r $FIXTURE $T/auth/n1; cp -r $FIXTURE $T/auth/n2; port=$((23000 + RANDOM % 5000))
+timeout 120 $BIN manager --paradigm 1 --root $T/auth/n1 --dag $DAG --costs $COSTS --workers 1 \
+  --listen 127.0.0.1:$port --events $T/auth/manager.jsonl --token s3cret 2> $T/auth/manager.err &
+mp=$!
+if timeout 60 $BIN worker --paradigm 1 --root $T/auth/n2 --dag $T/otherdag.json --costs $COSTS --node 2 \
+     --manager 127.0.0.1:$port --lean $LEAN --token s3cret 2> $T/auth/w_dag.err; then
+  echo "worker with a different DAG was admitted"; exit 1; fi
+grep -q 'different DAG' $T/auth/w_dag.err || { cat $T/auth/w_dag.err; echo "DAG mismatch not reported"; exit 1; }
+if timeout 60 $BIN worker --paradigm 1 --root $T/auth/n2 --dag $DAG --costs $COSTS --node 2 \
+     --manager 127.0.0.1:$port --lean $LEAN --token wrong 2> $T/auth/w_tok.err; then
+  echo "worker with a wrong token was admitted"; exit 1; fi
+grep -q 'token' $T/auth/w_tok.err || { cat $T/auth/w_tok.err; echo "wrong token not reported"; exit 1; }
+# the manager rejected both and still serves the right worker
+DISTRILAKE_TOKEN=s3cret timeout 120 $BIN worker --paradigm 1 --root $T/auth/n2 --dag $DAG --costs $COSTS \
+  --node 2 --manager 127.0.0.1:$port --lean $LEAN 2> $T/auth/w_ok.err || { cat $T/auth/w_ok.err; echo "right worker failed"; exit 1; }
+wait $mp || { cat $T/auth/manager.err; echo "manager failed after rejections"; exit 1; }
+echo "inputs: missing --dag, a different DAG and a wrong token are refused; the build then completes"
 echo "e2e: ok"

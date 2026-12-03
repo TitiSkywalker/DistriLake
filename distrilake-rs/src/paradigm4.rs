@@ -15,6 +15,12 @@
 //!   request for v is closed;
 //! * after building v, it broadcasts b(v) to all other workers.
 //!
+//! Links are independent TCP connections, so b(v) from the winner can reach a worker before
+//! the last vote of v's round does. The worker still completes the round when that vote
+//! arrives, which closes its own open request for v; a bundle is only accepted from the winner
+//! of v (checked when the round is decided, if it arrives first).
+//!
+//! Only peers 1..N presenting the same DAG, costs and token join the mesh (proto.rs hello).
 //! The doc assumes no worker fails; a silent worker blocks every round it hasn't answered.
 //! Not fixed by the doc: if every worker gives up on v (possible when no one has a free place
 //! at that moment), the round decides nothing; v is then requested again by the first worker
@@ -23,8 +29,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, LineWriter, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{LineWriter, Write};
+use std::net::TcpListener;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,9 +38,9 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{arrived, connect};
+use crate::common::{accept, arrived, dial, Reader, Writer};
 use crate::dag::Dag;
-use crate::proto::{bundle, read_frame, recv_header, send, unbundle};
+use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
 use crate::workspace::Workspace;
 
 pub struct Config {
@@ -45,14 +51,29 @@ pub struct Config {
     pub n: usize,
     pub costs: BTreeMap<String, u64>,
     pub events: Option<String>,
+    pub hello: Hello,
 }
 
 enum Msg {
     /// from peer: request(v, workload) or give-up (workload = None); round = attempt number
-    Vote { from: usize, m: String, round: u64, workload: Option<u64> },
-    Bundle { from: usize, m: String, b: Vec<u8> },
-    Complete { from: usize },
-    Closed { from: usize, err: String },
+    Vote {
+        from: usize,
+        m: String,
+        round: u64,
+        workload: Option<u64>,
+    },
+    Bundle {
+        from: usize,
+        m: String,
+        b: Vec<u8>,
+    },
+    Complete {
+        from: usize,
+    },
+    Closed {
+        from: usize,
+        err: String,
+    },
     Built(String, crate::workspace::Compiled),
     Lost(String),
 }
@@ -73,35 +94,41 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         bail!("n must be at least 1");
     }
     let (tx, rx) = mpsc::channel::<Msg>();
-    let mut out: BTreeMap<usize, BufWriter<TcpStream>> = BTreeMap::new();
+    let mut out: BTreeMap<usize, Writer> = BTreeMap::new();
 
-    // full mesh: listen for higher indices, dial lower ones
-    let listener = TcpListener::bind(&cfg.peers[me - 1]).with_context(|| format!("bind {}", cfg.peers[me - 1]))?;
+    // full mesh: listen for higher indices, dial lower ones; both sides check the hello
+    let listener = TcpListener::bind(&cfg.peers[me - 1])
+        .with_context(|| format!("bind {}", cfg.peers[me - 1]))?;
     for j in 1..me {
-        let s = connect(&cfg.peers[j - 1])?;
-        let mut w = BufWriter::with_capacity(1 << 20, s.try_clone()?);
-        send(&mut w, &json!({"op": "hello", "node": me}), None)?;
-        let r = BufReader::with_capacity(1 << 20, s);
+        let (got, r, w) = dial(&cfg.peers[j - 1], me, &cfg.hello)?;
+        if got != j {
+            bail!("{} answered as node {got}, expected {j}", cfg.peers[j - 1]);
+        }
         let tx = tx.clone();
         std::thread::spawn(move || reader(j, r, tx));
         out.insert(j, w);
     }
     while out.len() < n_peers - 1 {
-        let (s, _) = listener.accept()?;
-        s.set_nodelay(true)?;
-        let mut r = BufReader::with_capacity(1 << 20, s.try_clone()?);
-        let hello = recv_header(&mut r)?;
-        let j = hello["node"].as_u64().context("hello without node")? as usize;
-        if hello["op"] != "hello" || j <= me || j > n_peers || out.contains_key(&j) {
-            bail!("bad hello {hello}");
-        }
-        out.insert(j, BufWriter::with_capacity(1 << 20, s));
+        let (j, r, w) = accept(&listener, me, &cfg.hello, &mut |j| {
+            if j <= me || j > n_peers {
+                bail!("node {j} must dial lower indices only (this is {me} of {n_peers})");
+            }
+            if out.contains_key(&j) {
+                bail!("node {j} is already connected");
+            }
+            Ok(())
+        })?;
+        out.insert(j, w);
         let tx = tx.clone();
         std::thread::spawn(move || reader(j, r, tx));
     }
 
     let ws = Arc::new(ws);
-    let mut events = cfg.events.as_ref().map(|p| File::create(p).map(LineWriter::new)).transpose()?;
+    let mut events = cfg
+        .events
+        .as_ref()
+        .map(|p| File::create(p).map(LineWriter::new))
+        .transpose()?;
     let t0 = Instant::now();
     let mut log = |v: Value| {
         if let Some(e) = events.as_mut() {
@@ -110,18 +137,35 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             let _ = writeln!(e, "{v}");
         }
     };
-    log(json!({"ev": "start", "node": me, "workers": n_peers, "modules": dag.modules.len(), "n": cfg.n}));
-    let cost = |m: &str| cfg.costs.get(m).copied().with_context(|| format!("no cost w({m})"));
+    log(
+        json!({"ev": "start", "node": me, "workers": n_peers, "modules": dag.modules.len(), "n": cfg.n}),
+    );
+    let cost = |m: &str| {
+        cfg.costs
+            .get(m)
+            .copied()
+            .with_context(|| format!("no cost w({m})"))
+    };
 
     let mut have: BTreeSet<String> = BTreeSet::new();
-    let mut missing: BTreeMap<&str, usize> = dag.deps.iter().map(|(m, d)| (m.as_str(), d.len())).collect();
-    let mut queue: VecDeque<String> = missing.iter().filter(|(_, k)| **k == 0).map(|(m, _)| m.to_string()).collect();
+    let mut missing: BTreeMap<&str, usize> = dag
+        .deps
+        .iter()
+        .map(|(m, d)| (m.as_str(), d.len()))
+        .collect();
+    let mut queue: VecDeque<String> = missing
+        .iter()
+        .filter(|(_, k)| **k == 0)
+        .map(|(m, _)| m.to_string())
+        .collect();
     let mut open: BTreeSet<String> = BTreeSet::new(); // my open requests
     let mut running: BTreeMap<String, u64> = BTreeMap::new(); // my running jobs -> w(v)
-    // rounds per module: attempt number -> votes; the current attempt per module
+                                                              // rounds per (module, attempt) -> votes; the current attempt per module
     let mut rounds: BTreeMap<(String, u64), Round> = BTreeMap::new();
     let mut attempt: BTreeMap<String, u64> = BTreeMap::new();
     let mut decided: BTreeMap<String, usize> = BTreeMap::new(); // module -> builder
+                                                                // b(v) that arrived before this worker decided v's round: v -> sender, checked on decision
+    let mut early: BTreeMap<String, usize> = BTreeMap::new();
     let mut complete: BTreeSet<usize> = BTreeSet::new(); // peers that hold every module
     let mut announced = false;
     let total = dag.modules.len();
@@ -154,19 +198,45 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 continue; // nothing to do for m here
             }
             let a = *attempt.get(&m).unwrap_or(&0);
-            if rounds.get(&(m.clone(), a)).is_some_and(|r| r.votes.contains_key(&me)) {
+            if rounds
+                .get(&(m.clone(), a))
+                .is_some_and(|r| r.votes.contains_key(&me))
+            {
                 // I already voted in m's current round (gave up); wait for it to end
                 deferred.push_back(m);
                 continue;
             }
             let wl = workload!();
-            broadcast!(json!({"op": "vote", "m": m, "round": a, "workload": wl}), None);
+            broadcast!(
+                json!({"op": "vote", "m": m, "round": a, "workload": wl}),
+                None
+            );
             log(json!({"ev": "request", "m": m, "round": a, "workload": wl}));
             open.insert(m.clone());
-            rounds.entry((m.clone(), a)).or_default().votes.insert(me, Some(wl));
+            rounds
+                .entry((m.clone(), a))
+                .or_default()
+                .votes
+                .insert(me, Some(wl));
             attempt.entry(m.clone()).or_insert(a);
-            try_decide(&m, a, n_peers, me, &mut rounds, &mut attempt, &mut decided, &mut open, &mut running,
-                       &mut queue, &cost, &ws, &tx, &mut log)?;
+            try_decide(
+                &m,
+                a,
+                n_peers,
+                me,
+                &mut rounds,
+                &mut attempt,
+                &mut decided,
+                &mut early,
+                &have,
+                &mut open,
+                &mut running,
+                &mut queue,
+                &cost,
+                &ws,
+                &tx,
+                &mut log,
+            )?;
         }
         queue.extend(deferred);
 
@@ -183,39 +253,90 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
 
         // 3. next event
         match rx.recv().context("all peers disconnected")? {
-            Msg::Vote { from, m, round, workload } => {
-                log(json!({"ev": "vote_in", "m": m, "from": from, "round": round, "workload": workload}));
-                if decided.contains_key(&m) || have.contains(&m) {
-                    continue; // late vote for a decided module
+            Msg::Vote {
+                from,
+                m,
+                round,
+                workload,
+            } => {
+                log(
+                    json!({"ev": "vote_in", "m": m, "from": from, "round": round, "workload": workload}),
+                );
+                if !dag.deps.contains_key(&m) {
+                    bail!("peer {from} voted on {m:?}, which is not in the DAG");
                 }
+                if decided.contains_key(&m) {
+                    // a round is decided only once every worker's vote is in, and a decided
+                    // module gets no new round
+                    bail!("peer {from} voted on {m} after its round was decided");
+                }
+                // b(v) may already be here (it can overtake the last vote): the round is still
+                // completed, so that my open request for v is closed
                 let cur = *attempt.entry(m.clone()).or_insert(round);
                 if round > cur {
                     // a new round for m began elsewhere (the previous one decided nothing)
                     attempt.insert(m.clone(), round);
                 }
                 let r = rounds.entry((m.clone(), round)).or_default();
-                r.votes.insert(from, workload);
+                if r.votes.insert(from, workload).is_some() {
+                    bail!("peer {from} voted twice in round {round} of {m}");
+                }
                 if !r.votes.contains_key(&me) {
                     // my one message for this round: compete or give up
                     let ready = missing.get(m.as_str()) == Some(&0) && !have.contains(&m);
-                    let mine = if ready && free!() { Some(workload!()) } else { None };
-                    broadcast!(json!({"op": "vote", "m": m, "round": round, "workload": mine}), None);
-                    log(json!({"ev": if mine.is_some() { "request" } else { "giveup" }, "m": m, "round": round,
-                               "workload": mine}));
+                    let mine = if ready && free!() {
+                        Some(workload!())
+                    } else {
+                        None
+                    };
+                    broadcast!(
+                        json!({"op": "vote", "m": m, "round": round, "workload": mine}),
+                        None
+                    );
+                    log(
+                        json!({"ev": if mine.is_some() { "request" } else { "giveup" }, "m": m, "round": round,
+                               "workload": mine}),
+                    );
                     if mine.is_some() {
                         open.insert(m.clone());
                     }
-                    rounds.get_mut(&(m.clone(), round)).unwrap().votes.insert(me, mine);
+                    rounds
+                        .get_mut(&(m.clone(), round))
+                        .unwrap()
+                        .votes
+                        .insert(me, mine);
                 }
-                try_decide(&m, round, n_peers, me, &mut rounds, &mut attempt, &mut decided, &mut open, &mut running,
-                           &mut queue, &cost, &ws, &tx, &mut log)?;
+                try_decide(
+                    &m,
+                    round,
+                    n_peers,
+                    me,
+                    &mut rounds,
+                    &mut attempt,
+                    &mut decided,
+                    &mut early,
+                    &have,
+                    &mut open,
+                    &mut running,
+                    &mut queue,
+                    &cost,
+                    &ws,
+                    &tx,
+                    &mut log,
+                )?;
             }
             Msg::Built(m, c) => {
                 let b = bundle(&ws.build, &c.files)?;
-                log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
-                           "instr_k": c.instr_k, "seconds": c.seconds}));
+                log(
+                    json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
+                           "instr_k": c.instr_k, "seconds": c.seconds}),
+                );
                 if c.rc != 0 {
-                    bail!("{m} failed to compile (rc {}):\n{}", c.rc, String::from_utf8_lossy(&c.log));
+                    bail!(
+                        "{m} failed to compile (rc {}):\n{}",
+                        c.rc,
+                        String::from_utf8_lossy(&c.log)
+                    );
                 }
                 running.remove(&m);
                 broadcast!(json!({"op": "bundle", "m": m}), Some(&b));
@@ -223,6 +344,20 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
             }
             Msg::Bundle { from, m, b } => {
+                if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
+                    bail!(
+                        "peer {from} sent b({m:?}), which is unknown, already here, or built here"
+                    );
+                }
+                match decided.get(&m) {
+                    Some(&wn) if wn != from => {
+                        bail!("peer {from} sent b({m}), but {wn} won its round")
+                    }
+                    Some(_) => {}
+                    None => {
+                        early.insert(m.clone(), from); // checked when the round is decided
+                    }
+                }
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
@@ -251,6 +386,8 @@ fn try_decide(
     rounds: &mut BTreeMap<(String, u64), Round>,
     attempt: &mut BTreeMap<String, u64>,
     decided: &mut BTreeMap<String, usize>,
+    early: &mut BTreeMap<String, usize>,
+    have: &BTreeSet<String>,
     open: &mut BTreeSet<String>,
     running: &mut BTreeMap<String, u64>,
     queue: &mut VecDeque<String>,
@@ -260,16 +397,31 @@ fn try_decide(
     log: &mut dyn FnMut(Value),
 ) -> Result<()> {
     let key = (m.to_string(), a);
-    let Some(r) = rounds.get(&key) else { return Ok(()) };
+    let Some(r) = rounds.get(&key) else {
+        return Ok(());
+    };
     if r.votes.len() < n_peers {
         return Ok(());
     }
     let r = rounds.remove(&key).unwrap();
-    let winner = r.votes.iter().filter_map(|(&n, wl)| wl.map(|w| (w, n))).min().map(|(_, n)| n);
+    let winner = r
+        .votes
+        .iter()
+        .filter_map(|(&n, wl)| wl.map(|w| (w, n)))
+        .min()
+        .map(|(_, n)| n);
     open.remove(m); // my request (if any) is closed by the decision
     match winner {
         Some(wn) => {
             decided.insert(m.to_string(), wn);
+            if let Some(from) = early.remove(m) {
+                if from != wn {
+                    bail!("peer {from} sent b({m}) before its round was decided, but {wn} won it");
+                }
+            }
+            if wn == me && have.contains(m) {
+                bail!("won {m}, but its bundle is already here");
+            }
             log(json!({"ev": "decide", "m": m, "round": a, "winner": wn,
                        "requests": r.votes.values().filter(|w| w.is_some()).count()}));
             if wn == me {
@@ -298,7 +450,7 @@ fn try_decide(
     Ok(())
 }
 
-fn reader(from: usize, mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
+fn reader(from: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
             let h = recv_header(&mut r)?;
@@ -310,7 +462,11 @@ fn reader(from: usize, mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
                     round: h["round"].as_u64().unwrap_or(0),
                     workload: h["workload"].as_u64(),
                 })?,
-                Some("bundle") => tx.send(Msg::Bundle { from, m, b: read_frame(&mut r)? })?,
+                Some("bundle") => tx.send(Msg::Bundle {
+                    from,
+                    m,
+                    b: read_bundle(&mut r)?,
+                })?,
                 Some("complete") => {
                     tx.send(Msg::Complete { from })?;
                 }
@@ -321,6 +477,9 @@ fn reader(from: usize, mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
     if let Err(e) = res {
         // a clean close after the peer announced `complete` is normal (it has nothing left to
         // send); any other close is an error
-        let _ = tx.send(Msg::Closed { from, err: format!("{}", anyhow!(e)) });
+        let _ = tx.send(Msg::Closed {
+            from,
+            err: format!("{}", anyhow!(e)),
+        });
     }
 }

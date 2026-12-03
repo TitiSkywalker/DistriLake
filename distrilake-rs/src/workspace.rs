@@ -12,6 +12,9 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+/// Library names, and for each its `-D` options.
+type LibOptions = (Vec<String>, BTreeMap<String, Vec<String>>);
+
 pub struct Workspace {
     pub root: PathBuf,
     pub lean: PathBuf,
@@ -37,7 +40,9 @@ pub struct Compiled {
 
 impl Workspace {
     pub fn open(root: &Path, lean: &Path, measure: bool) -> Result<Workspace> {
-        let root = root.canonicalize().with_context(|| format!("workspace {}", root.display()))?;
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("workspace {}", root.display()))?;
         let build = root.join(".lake/build");
         let mut paths = Vec::new();
         if let Ok(rd) = std::fs::read_dir(root.join(".lake/packages")) {
@@ -52,11 +57,22 @@ impl Workspace {
         }
         paths.push(build.join("lib/lean").to_string_lossy().into_owned());
         let (libs, options) = lakefile_libs(&root)?;
-        Ok(Workspace { lean: lean.to_path_buf(), lean_path: paths.join(":"), build, measure, options, libs, root })
+        Ok(Workspace {
+            lean: lean.to_path_buf(),
+            lean_path: paths.join(":"),
+            build,
+            measure,
+            options,
+            libs,
+            root,
+        })
     }
 
     fn lib_of(&self, module: &str) -> Option<&String> {
-        self.libs.iter().filter(|l| module == l.as_str() || module.starts_with(&format!("{l}."))).max_by_key(|l| l.len())
+        self.libs
+            .iter()
+            .filter(|l| module == l.as_str() || module.starts_with(&format!("{l}.")))
+            .max_by_key(|l| l.len())
     }
 
     fn rel(module: &str) -> String {
@@ -76,10 +92,16 @@ impl Workspace {
         for f in [&olean, &c] {
             std::fs::create_dir_all(f.parent().unwrap())?;
         }
-        let perf = std::env::temp_dir().join(format!("dl-{}-{}.perf", std::process::id(), rel.replace('/', "_")));
+        let perf = std::env::temp_dir().join(format!(
+            "dl-{}-{}.perf",
+            std::process::id(),
+            rel.replace('/', "_")
+        ));
         let mut cmd = if self.measure {
             let mut c = Command::new("perf");
-            c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"]).arg(&perf).arg("--");
+            c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"])
+                .arg(&perf)
+                .arg("--");
             c.arg(&self.lean);
             c
         } else {
@@ -90,13 +112,22 @@ impl Workspace {
                 cmd.arg("-D").arg(o);
             }
         }
-        cmd.arg(self.source(module)).arg("-o").arg(&olean).arg("-i").arg(&ilean).arg("-c").arg(&c);
-        cmd.env("LEAN_PATH", &self.lean_path).current_dir(&self.root);
+        cmd.arg(self.source(module))
+            .arg("-o")
+            .arg(&olean)
+            .arg("-i")
+            .arg(&ilean)
+            .arg("-c")
+            .arg(&c);
+        cmd.env("LEAN_PATH", &self.lean_path)
+            .current_dir(&self.root);
         let t = std::time::Instant::now();
         let out = if self.measure {
-            cmd.output().context("running perf stat -- lean (is perf installed?)")?
+            cmd.output()
+                .context("running perf stat -- lean (is perf installed?)")?
         } else {
-            cmd.output().with_context(|| format!("running {}", self.lean.display()))?
+            cmd.output()
+                .with_context(|| format!("running {}", self.lean.display()))?
         };
         let seconds = t.elapsed().as_secs_f64();
         let (instr_u, instr_k) = if self.measure {
@@ -117,11 +148,24 @@ impl Workspace {
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
-        let files = [olean.clone(), olean.with_extension("olean.private"), olean.with_extension("olean.server"), ilean, c]
-            .into_iter()
-            .filter(|f| f.exists())
-            .collect();
-        Ok(Compiled { rc, log, instr_u, instr_k, seconds, files })
+        let files = [
+            olean.clone(),
+            olean.with_extension("olean.private"),
+            olean.with_extension("olean.server"),
+            ilean,
+            c,
+        ]
+        .into_iter()
+        .filter(|f| f.exists())
+        .collect();
+        Ok(Compiled {
+            rc,
+            log,
+            instr_u,
+            instr_k,
+            seconds,
+            files,
+        })
     }
 }
 
@@ -143,16 +187,30 @@ fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
     (u, k)
 }
 
-/// Library names and their `leanOptions` (as `name=value` for `-D`) from lakefile.toml.
-fn lakefile_libs(root: &Path) -> Result<(Vec<String>, BTreeMap<String, Vec<String>>)> {
+/// Library names and their `leanOptions`, per library. (as `name=value` for `-D`) from lakefile.toml.
+fn lakefile_libs(root: &Path) -> Result<LibOptions> {
     let path = root.join("lakefile.toml");
-    let text = std::fs::read_to_string(&path).with_context(|| format!("{} (only lakefile.toml is supported)", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("{} (only lakefile.toml is supported)", path.display()))?;
     let v: toml::Value = toml::from_str(&text)?;
-    let global = v.get("leanOptions").and_then(|o| o.as_table()).cloned().unwrap_or_default();
+    let global = v
+        .get("leanOptions")
+        .and_then(|o| o.as_table())
+        .cloned()
+        .unwrap_or_default();
     let mut libs = Vec::new();
     let mut opts = BTreeMap::new();
-    for lib in v.get("lean_lib").and_then(|l| l.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
-        let name = lib.get("name").and_then(|n| n.as_str()).context("lean_lib without name")?.to_string();
+    for lib in v
+        .get("lean_lib")
+        .and_then(|l| l.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+    {
+        let name = lib
+            .get("name")
+            .and_then(|n| n.as_str())
+            .context("lean_lib without name")?
+            .to_string();
         let mut o = global.clone();
         if let Some(t) = lib.get("leanOptions").and_then(|o| o.as_table()) {
             o.extend(t.clone());

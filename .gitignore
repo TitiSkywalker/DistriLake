@@ -2,6 +2,3 @@ work/
 target/
 results/
 .vscode/
-__pycache__/
-.run_experiment.frozen.sh
-.run_p1.frozen.sh

@@ -2,7 +2,7 @@
 name = "distrilake"
 version = "0.2.0"
 edition = "2021"
-description = "Distributed Lean builds: theory/formalization.md, paradigm 1 (centralized FCFS)"
+description = "Distributed Lean builds: paradigms 1-4 of theory/formalization.md"
 
 [dependencies]
 anyhow = "1"

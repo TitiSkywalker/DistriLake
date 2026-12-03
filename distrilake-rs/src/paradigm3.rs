@@ -7,27 +7,51 @@
 //!   to the smaller index) and explicitly refuse the others; later requests for v are refused.
 //! * The builder returns b(v) to the manager, which pushes it to every other worker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::centralized::{manager, worker};
-use crate::dag::Dag;
-use crate::workspace::Workspace;
+use crate::centralized::{manager, worker, Inputs};
+use crate::proto::Hello;
 
-pub fn manager(listen: String, workers: usize, modules: usize, events: String, t: Duration) -> Result<()> {
-    manager::run(manager::Config { listen, workers, modules, events, policy: manager::Policy::Weighted(t) })
+pub fn manager(
+    listen: String,
+    workers: usize,
+    modules: BTreeSet<String>,
+    events: String,
+    t: Duration,
+    hello: Hello,
+) -> Result<()> {
+    manager::run(manager::Config {
+        listen,
+        workers,
+        modules,
+        events,
+        policy: manager::Policy::Weighted(t),
+        hello,
+    })
 }
 
-pub fn worker(
-    manager: String,
-    node: usize,
-    n: usize,
-    costs: BTreeMap<String, u64>,
-    events: Option<String>,
-    dag: Dag,
-    ws: Workspace,
-) -> Result<()> {
-    worker::run(worker::Config { manager, node, events, n, costs: Some(costs) }, dag, ws)
+pub fn worker(inputs: Inputs, n: usize, costs: BTreeMap<String, u64>) -> Result<()> {
+    let Inputs {
+        manager,
+        node,
+        events,
+        dag,
+        ws,
+        hello,
+    } = inputs;
+    worker::run(
+        worker::Config {
+            manager,
+            node,
+            events,
+            n,
+            costs: Some(costs),
+            hello,
+        },
+        dag,
+        ws,
+    )
 }

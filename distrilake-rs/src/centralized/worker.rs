@@ -12,8 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, LineWriter, Write};
-use std::net::TcpStream;
+use std::io::{LineWriter, Write};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,9 +20,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{arrived, connect};
+use crate::common::{arrived, dial, Reader, Writer};
 use crate::dag::Dag;
-use crate::proto::{bundle, read_frame, recv_header, send, unbundle};
+use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
 use crate::workspace::Workspace;
 
 enum Msg {
@@ -43,6 +42,7 @@ pub struct Config {
     pub n: usize,
     /// paradigm 3: w(v) per module, attached to requests as the running jobs' sum
     pub costs: Option<BTreeMap<String, u64>>,
+    pub hello: Hello,
 }
 
 /// Running jobs and open requests of this worker.
@@ -65,17 +65,18 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     if cfg.n == 0 {
         bail!("n must be at least 1");
     }
-    let s = connect(&cfg.manager)?;
-    let mut w = BufWriter::with_capacity(1 << 20, s.try_clone()?);
-    let r = BufReader::with_capacity(1 << 20, s);
-    send(&mut w, &json!({"op": "hello", "node": cfg.node}), None)?;
+    let (_manager, r, mut w) = dial(&cfg.manager, cfg.node, &cfg.hello)?;
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
         std::thread::spawn(move || reader(r, tx));
     }
     let ws = Arc::new(ws);
-    let mut events = cfg.events.as_ref().map(|p| File::create(p).map(LineWriter::new)).transpose()?;
+    let mut events = cfg
+        .events
+        .as_ref()
+        .map(|p| File::create(p).map(LineWriter::new))
+        .transpose()?;
     let t0 = Instant::now();
     let mut log = |v: Value| {
         if let Some(e) = events.as_mut() {
@@ -93,9 +94,17 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
 
     // local state: bundles present, and for each module how many imports are still missing
     let mut have: BTreeSet<String> = BTreeSet::new();
-    let mut missing: BTreeMap<&str, usize> = dag.deps.iter().map(|(m, d)| (m.as_str(), d.len())).collect();
+    let mut missing: BTreeMap<&str, usize> = dag
+        .deps
+        .iter()
+        .map(|(m, d)| (m.as_str(), d.len()))
+        .collect();
     let mut queue: VecDeque<String> = VecDeque::new();
-    let mut slots = Slots { n: cfg.n, open: BTreeSet::new(), running: BTreeMap::new() };
+    let mut slots = Slots {
+        n: cfg.n,
+        open: BTreeSet::new(),
+        running: BTreeMap::new(),
+    };
     let weighted = cfg.costs.is_some();
 
     for (m, k) in &missing {
@@ -133,8 +142,10 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             }
             Msg::Built(m, c) => {
                 let b = bundle(&ws.build, &c.files)?;
-                log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
-                           "instr_k": c.instr_k, "seconds": c.seconds}));
+                log(
+                    json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
+                           "instr_k": c.instr_k, "seconds": c.seconds}),
+                );
                 let header = json!({"op": "done", "m": m, "rc": c.rc, "instr_u": c.instr_u, "instr_k": c.instr_k,
                                     "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
                 send(&mut w, &header, Some(&b))?;
@@ -145,6 +156,10 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 }
             }
             Msg::Bundle(m, b) => {
+                if !dag.deps.contains_key(&m) || have.contains(&m) || slots.running.contains_key(&m)
+                {
+                    bail!("manager pushed {m:?}, which is unknown, already here, or built here");
+                }
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "bytes": b.len()}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
@@ -156,7 +171,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     bail!("manager reports a failed build");
                 }
                 if have.len() != dag.modules.len() {
-                    bail!("manager finished but this node has {} of {} modules", have.len(), dag.modules.len());
+                    bail!(
+                        "manager finished but this node has {} of {} modules",
+                        have.len(),
+                        dag.modules.len()
+                    );
                 }
                 return Ok(());
             }
@@ -171,7 +190,7 @@ fn request_more(
     queue: &mut VecDeque<String>,
     have: &BTreeSet<String>,
     weighted: bool,
-    w: &mut BufWriter<TcpStream>,
+    w: &mut Writer,
     log: &mut dyn FnMut(Value),
 ) -> Result<()> {
     while !slots.full() {
@@ -190,7 +209,7 @@ fn request_more(
     Ok(())
 }
 
-fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
+fn reader(mut r: Reader, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
             let h = recv_header(&mut r)?;
@@ -198,7 +217,7 @@ fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
             match h["op"].as_str() {
                 Some("build") => tx.send(Msg::Build(m))?,
                 Some("refuse") => tx.send(Msg::Refuse(m))?,
-                Some("bundle") => tx.send(Msg::Bundle(m, read_frame(&mut r)?))?,
+                Some("bundle") => tx.send(Msg::Bundle(m, read_bundle(&mut r)?))?,
                 Some("finish") => {
                     tx.send(Msg::Finish(h["ok"].as_bool().unwrap_or(false)))?;
                     return Ok(());
