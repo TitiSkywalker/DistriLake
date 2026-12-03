@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use crate::common::{accept, arrived, dial, Reader, Writer};
 use crate::dag::Dag;
 use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
+use crate::trace::{now, Trace};
 use crate::workspace::Workspace;
 
 pub struct Config {
@@ -52,6 +53,7 @@ pub struct Config {
     pub costs: BTreeMap<String, u64>,
     pub events: Option<String>,
     pub hello: Hello,
+    pub trace: Option<String>,
 }
 
 enum Msg {
@@ -124,6 +126,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     }
 
     let ws = Arc::new(ws);
+    let mut trace = Trace::open(cfg.trace.as_deref(), me)?;
+    trace.write(
+        json!({"ev": "run", "role": "peer", "paradigm": 4, "n": cfg.n,
+                       "workers": n_peers, "modules": dag.modules.len()}),
+    );
     let mut events = cfg
         .events
         .as_ref()
@@ -236,6 +243,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 &ws,
                 &tx,
                 &mut log,
+                &mut trace,
             )?;
         }
         queue.extend(deferred);
@@ -248,6 +256,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         }
         if announced && complete.len() == n_peers - 1 {
             log(json!({"ev": "finish", "ok": true}));
+            trace.write(json!({"ev": "finish", "ok": true}));
             return Ok(());
         }
 
@@ -323,10 +332,15 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     &ws,
                     &tx,
                     &mut log,
+                    &mut trace,
                 )?;
             }
             Msg::Built(m, c) => {
                 let b = bundle(&ws.build, &c.files)?;
+                trace.write(
+                    json!({"ev": "built", "m": m, "rc": c.rc, "seconds": c.seconds,
+                                   "instr_u": c.instr_u, "instr_k": c.instr_k, "bytes": b.len()}),
+                );
                 log(
                     json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
                            "instr_k": c.instr_k, "seconds": c.seconds}),
@@ -339,7 +353,12 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     );
                 }
                 running.remove(&m);
-                broadcast!(json!({"op": "bundle", "m": m}), Some(&b));
+                for (&to, w) in out.iter_mut() {
+                    let s0 = now();
+                    send(w, &json!({"op": "bundle", "m": m}), Some(&b))?;
+                    trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": b.len(),
+                                       "t0": s0, "t1": now()}));
+                }
                 log(json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": n_peers - 1}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
             }
@@ -360,6 +379,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 }
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
+                trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": b.len()}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
             }
             Msg::Complete { from } => {
@@ -395,6 +415,7 @@ fn try_decide(
     ws: &Arc<Workspace>,
     tx: &mpsc::Sender<Msg>,
     log: &mut dyn FnMut(Value),
+    trace: &mut Trace,
 ) -> Result<()> {
     let key = (m.to_string(), a);
     let Some(r) = rounds.get(&key) else {
@@ -427,6 +448,7 @@ fn try_decide(
             if wn == me {
                 running.insert(m.to_string(), cost(m)?);
                 log(json!({"ev": "build", "m": m}));
+                trace.write(json!({"ev": "compile", "m": m}));
                 let ws = ws.clone();
                 let tx = tx.clone();
                 let m = m.to_string();

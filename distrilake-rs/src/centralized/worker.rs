@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::common::{arrived, dial, Reader, Writer};
 use crate::dag::Dag;
 use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
+use crate::trace::Trace;
 use crate::workspace::Workspace;
 
 enum Msg {
@@ -43,6 +44,9 @@ pub struct Config {
     /// paradigm 3: w(v) per module, attached to requests as the running jobs' sum
     pub costs: Option<BTreeMap<String, u64>>,
     pub hello: Hello,
+    /// paradigm number, for the trace
+    pub paradigm: u32,
+    pub trace: Option<String>,
 }
 
 /// Running jobs and open requests of this worker.
@@ -72,6 +76,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         std::thread::spawn(move || reader(r, tx));
     }
     let ws = Arc::new(ws);
+    let mut trace = Trace::open(cfg.trace.as_deref(), cfg.node)?;
+    trace.write(
+        json!({"ev": "run", "role": "worker", "paradigm": cfg.paradigm, "n": cfg.n,
+                       "modules": dag.modules.len()}),
+    );
     let mut events = cfg
         .events
         .as_ref()
@@ -122,6 +131,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 }
                 slots.running.insert(m.clone(), cost(&m)?);
                 log(json!({"ev": "build", "m": m}));
+                trace.write(json!({"ev": "compile", "m": m}));
                 let ws = ws.clone();
                 let tx = tx.clone();
                 std::thread::spawn(move || {
@@ -142,6 +152,10 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             }
             Msg::Built(m, c) => {
                 let b = bundle(&ws.build, &c.files)?;
+                trace.write(
+                    json!({"ev": "built", "m": m, "rc": c.rc, "seconds": c.seconds,
+                                   "instr_u": c.instr_u, "instr_k": c.instr_k, "bytes": b.len()}),
+                );
                 log(
                     json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
                            "instr_k": c.instr_k, "seconds": c.seconds}),
@@ -162,11 +176,13 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 }
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "bytes": b.len()}));
+                trace.write(json!({"ev": "recv", "m": m, "from": 1, "bytes": b.len()}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
                 request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
             }
             Msg::Finish(ok) => {
                 log(json!({"ev": "finish", "ok": ok, "have": have.len()}));
+                trace.write(json!({"ev": "finish", "ok": ok}));
                 if !ok {
                     bail!("manager reports a failed build");
                 }

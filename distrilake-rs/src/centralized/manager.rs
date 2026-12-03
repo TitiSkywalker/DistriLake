@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 
 use crate::common::{accept, Reader, Writer};
 use crate::proto::{read_bundle, recv_header, send, Hello};
+use crate::trace::{now, Trace};
 
 enum Msg {
     Request {
@@ -43,6 +44,8 @@ enum Msg {
         rc: i64,
         header: Value,
         bundle: Vec<u8>,
+        /// Unix times: done header read, bundle read (the upload as the manager saw it)
+        up: (f64, f64),
     },
     Gone {
         node: usize,
@@ -66,6 +69,9 @@ pub struct Config {
     pub events: String,
     pub policy: Policy,
     pub hello: Hello,
+    /// paradigm number, for the trace
+    pub paradigm: u32,
+    pub trace: Option<String>,
 }
 
 type Out = BTreeMap<usize, Writer>;
@@ -150,6 +156,11 @@ pub fn run(cfg: Config) -> Result<()> {
         std::thread::spawn(move || reader(node, r, tx));
     }
     drop(tx);
+    let mut trace = Trace::open(cfg.trace.as_deref(), 1)?;
+    trace.write(
+        json!({"ev": "run", "role": "manager", "paradigm": cfg.paradigm,
+                       "workers": cfg.workers, "modules": cfg.modules.len()}),
+    );
     let t0 = Instant::now();
     let mut log = |v: Value| {
         let mut v = v;
@@ -247,7 +258,12 @@ pub fn run(cfg: Config) -> Result<()> {
                 rc,
                 header,
                 bundle,
+                up,
             }) => {
+                trace.write(
+                    json!({"ev": "upload", "m": m, "node": node, "bytes": bundle.len(),
+                                   "t0": up.0, "t1": up.1}),
+                );
                 log(
                     json!({"ev": "done", "m": m, "node": node, "rc": rc, "bytes": bundle.len(),
                            "instr_u": header["instr_u"], "instr_k": header["instr_k"], "seconds": header["seconds"]}),
@@ -270,7 +286,10 @@ pub fn run(cfg: Config) -> Result<()> {
                 // push b(v) to every other worker
                 for (&n, w) in out.iter_mut() {
                     if n != node {
+                        let s0 = crate::trace::now();
                         send(w, &json!({"op": "bundle", "m": m}), Some(&bundle))?;
+                        trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": bundle.len(),
+                                           "t0": s0, "t1": crate::trace::now()}));
                         log(json!({"ev": "push", "m": m, "node": n, "bytes": bundle.len()}));
                     }
                 }
@@ -282,6 +301,7 @@ pub fn run(cfg: Config) -> Result<()> {
         let _ = send(w, &json!({"op": "finish", "ok": result.is_ok()}), None);
     }
     log(json!({"ev": "finish", "ok": result.is_ok(), "built": built}));
+    trace.write(json!({"ev": "finish", "ok": result.is_ok()}));
     result
 }
 
@@ -297,7 +317,9 @@ fn reader(node: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
                     workload: h["workload"].as_u64(),
                 })?,
                 Some("done") => {
+                    let t_header = now();
                     let bundle = read_bundle(&mut r)?;
+                    let up = (t_header, now());
                     let rc = h["rc"].as_i64().unwrap_or(1);
                     tx.send(Msg::Done {
                         node,
@@ -305,6 +327,7 @@ fn reader(node: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
                         rc,
                         header: h,
                         bundle,
+                        up,
                     })?
                 }
                 op => bail!("unexpected op {op:?}"),

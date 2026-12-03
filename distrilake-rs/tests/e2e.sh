@@ -23,12 +23,15 @@ copies() {   # copies label count
 central() {   # central label paradigm workers [n] [t]  -> 0 if the build succeeded
   local label=$1 p=$2 W=$3 n=${4:-} t=${5:-0.1} port=$((23000 + RANDOM % 5000))
   copies $label $((W + 1))
+  local tm=(); [ -n "${TRACE:-}" ] && tm=(--trace $T/$label/manager.trace)
   $BIN manager --paradigm $p --root $T/$label/n1 --dag $DAG --costs $COSTS --workers $W \
-    --listen 127.0.0.1:$port --events $T/$label/manager.jsonl --t $t 2> $T/$label/manager.err &
+    --listen 127.0.0.1:$port --events $T/$label/manager.jsonl --t $t "${tm[@]}" \
+    2> $T/$label/manager.err &
   local mp=$! ws=()
   for i in $(seq 2 $((W + 1))); do
+    local tw=(); [ -n "${TRACE:-}" ] && tw=(--trace $T/$label/n$i.trace)
     $BIN worker --paradigm $p --root $T/$label/n$i --dag $DAG --node $i --manager 127.0.0.1:$port --lean $LEAN \
-      ${n:+--n $n} --costs $COSTS --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
+      ${n:+--n $n} --costs $COSTS --events $T/$label/n$i.jsonl "${tw[@]}" 2> $T/$label/n$i.err &
     ws+=($!)
   done
   local rc=0
@@ -42,8 +45,9 @@ peers() {   # peers label workers n  -> 0 if the build succeeded
   copies $label $W
   for i in $(seq 1 $W); do addrs="$addrs${addrs:+,}127.0.0.1:$((base + i))"; done
   for i in $(seq 1 $W); do
+    local tp=(); [ -n "${TRACE:-}" ] && tp=(--trace $T/$label/n$i.trace)
     $BIN peer --root $T/$label/n$i --dag $DAG --node $i --peers $addrs --n $n --costs $COSTS --lean $LEAN \
-      --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
+      --events $T/$label/n$i.jsonl "${tp[@]}" 2> $T/$label/n$i.err &
     ps+=($!)
   done
   local rc=0
@@ -120,4 +124,24 @@ DISTRILAKE_TOKEN=s3cret timeout 120 $BIN worker --paradigm 1 --root $T/auth/n2 -
   --node 2 --manager 127.0.0.1:$port --lean $LEAN 2> $T/auth/w_ok.err || { cat $T/auth/w_ok.err; echo "right worker failed"; exit 1; }
 wait $mp || { cat $T/auth/manager.err; echo "manager failed after rejections"; exit 1; }
 echo "inputs: missing --dag, a different DAG and a wrong token are refused; the build then completes"
+
+# traces: each node writes its own trace, and `distrilake trace` merges them into the single
+# file the visualizers read (viz/timeline.py, viz/video.py)
+FIXTURE=$HERE/fixture; DAG=$T/dag.json; COSTS=$T/costs.json
+MODS=$(cd $FIXTURE && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
+NMODS=$(echo "$MODS" | wc -l)
+TRACE=1
+ok_or_die central t1 1 2
+check_tr() { $PY $HERE/check_trace.py "$@" || exit 1; }
+merge() { $BIN trace $T/$1/run.jsonl $T/$1/*.trace; }
+merge t1; check_tr $T/t1/run.jsonl $NMODS 1 2
+ok_or_die central t2 2 2 3
+merge t2; check_tr $T/t2/run.jsonl $NMODS 2 2
+ok_or_die central t3 3 2 3 0.05
+merge t3; check_tr $T/t3/run.jsonl $NMODS 3 2
+ok_or_die peers t4 3 3
+merge t4; check_tr $T/t4/run.jsonl $NMODS 4 3
+unset TRACE
+echo "traces: paradigms 1-4 merge into one sorted trace per run (claims, puts, transfers)"
+
 echo "e2e: ok"

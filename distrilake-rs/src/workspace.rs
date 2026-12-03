@@ -171,7 +171,7 @@ impl Workspace {
 
 /// instructions:u and instructions:k from `perf stat -x,` output; None for a counter that is
 /// absent or "<not supported>" / "<not counted>".
-fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
+pub fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
     let (mut u, mut k) = (None, None);
     for l in text.lines() {
         let f: Vec<&str> = l.split(',').collect();

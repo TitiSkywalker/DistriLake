@@ -22,6 +22,7 @@ pub fn manager(
     events: String,
     t: Duration,
     hello: Hello,
+    trace: Option<String>,
 ) -> Result<()> {
     manager::run(manager::Config {
         listen,
@@ -30,6 +31,8 @@ pub fn manager(
         events,
         policy: manager::Policy::Weighted(t),
         hello,
+        paradigm: 3,
+        trace,
     })
 }
 
@@ -41,6 +44,7 @@ pub fn worker(inputs: Inputs, n: usize, costs: BTreeMap<String, u64>) -> Result<
         dag,
         ws,
         hello,
+        trace,
     } = inputs;
     worker::run(
         worker::Config {
@@ -50,6 +54,8 @@ pub fn worker(inputs: Inputs, n: usize, costs: BTreeMap<String, u64>) -> Result<
             n,
             costs: Some(costs),
             hello,
+            paradigm: 3,
+            trace,
         },
         dag,
         ws,

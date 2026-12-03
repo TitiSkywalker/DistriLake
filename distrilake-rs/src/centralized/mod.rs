@@ -19,4 +19,5 @@ pub struct Inputs {
     pub dag: Dag,
     pub ws: Workspace,
     pub hello: Hello,
+    pub trace: Option<String>,
 }

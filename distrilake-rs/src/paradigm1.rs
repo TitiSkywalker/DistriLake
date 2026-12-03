@@ -20,6 +20,7 @@ pub fn manager(
     modules: BTreeSet<String>,
     events: String,
     hello: Hello,
+    trace: Option<String>,
 ) -> Result<()> {
     manager::run(manager::Config {
         listen,
@@ -28,6 +29,8 @@ pub fn manager(
         events,
         policy: manager::Policy::Fcfs,
         hello,
+        paradigm: 1,
+        trace,
     })
 }
 
@@ -39,6 +42,7 @@ pub fn worker(inputs: Inputs) -> Result<()> {
         dag,
         ws,
         hello,
+        trace,
     } = inputs;
     worker::run(
         worker::Config {
@@ -48,6 +52,8 @@ pub fn worker(inputs: Inputs) -> Result<()> {
             n: 1,
             costs: None,
             hello,
+            paradigm: 1,
+            trace,
         },
         dag,
         ws,

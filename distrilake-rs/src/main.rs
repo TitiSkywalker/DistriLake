@@ -3,7 +3,11 @@
 //! The inputs of every node are the Lean project (`--root`), its DAG (`--dag DAG.json`) and
 //! w(v), the instructions to compile each module (`--costs COSTS.json`).
 //!
-//!   distrilake dag --root DIR [--out DAG.json]      DAG.json from the sources' import headers
+//!   distrilake dag   --root DIR [--out DAG.json]    DAG.json from the sources' import headers
+//!   distrilake costs --root DIR --dag DAG.json --out COSTS.json [--jobs J] [--lean PATH]
+//!                    [--events E.jsonl]
+//!     w(v) of every module: one `lean` per module under `perf stat` (instructions:u + :k),
+//!     in dependency order, J compiles at a time (default 1), into the workspace's .lake/build.
 //!
 //! Paradigms 1-3 (one manager + N workers):
 //!   distrilake manager --paradigm P --root DIR --dag DAG.json --costs W.json --workers N
@@ -25,6 +29,11 @@
 //! DAG.json maps each module of the project's own libraries to its imports:
 //!   {"P": ["P.A", "P.B"], "P.A": [], "P.B": []}
 //! (the form {"P": {"deps": [...]}} is accepted too; `distrilake dag` writes the first form).
+//! Traces (any node): --trace FILE writes that node's trace; merge one run's node traces with
+//!   distrilake trace OUT.jsonl MANAGER_TRACE WORKER_TRACE...     (paradigms 1-3)
+//!   distrilake trace OUT.jsonl PEER_TRACE...                     (paradigm 4)
+//! and render OUT.jsonl with viz/timeline.py and viz/video.py (see src/trace.rs).
+//!
 //! COSTS.json maps the same modules to w(v) (instructions), e.g. from an earlier build; every
 //! module of the DAG must have a positive cost.
 //!
@@ -42,12 +51,14 @@
 
 mod centralized;
 mod common;
+mod costs;
 mod dag;
 mod paradigm1;
 mod paradigm2;
 mod paradigm3;
 mod paradigm4;
 mod proto;
+mod trace;
 mod workspace;
 
 use std::collections::BTreeMap;
@@ -106,6 +117,13 @@ fn load_costs(path: &str, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // distrilake trace OUT.jsonl NODE_TRACE...: merge the per-node traces of one run
+    if args.get(1).map(String::as_str) == Some("trace") {
+        let (Some(out), inputs) = (args.get(2), &args[3.min(args.len())..]) else {
+            bail!("usage: distrilake trace OUT.jsonl NODE_TRACE.jsonl...");
+        };
+        return trace::merge(inputs, out);
+    }
     let root = PathBuf::from(need(&args, "--root")?);
     let lean = arg(&args, "--lean")
         .map(PathBuf::from)
@@ -126,6 +144,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // distrilake costs: measure w(v) of every module of the DAG, write COSTS.json
+    if args.get(1).map(String::as_str) == Some("costs") {
+        let ws = workspace::Workspace::open(&root, &lean, true)?;
+        let dag = dag::Dag::load(Path::new(&need(&args, "--dag")?), Path::new(&ws.root))?;
+        let jobs = arg(&args, "--jobs")
+            .map(|j| j.parse())
+            .transpose()?
+            .unwrap_or(1);
+        return costs::run(
+            ws,
+            &dag,
+            costs::Config {
+                jobs,
+                out: need(&args, "--out")?,
+                events: arg(&args, "--events"),
+            },
+        );
+    }
+
     let ws = workspace::Workspace::open(&root, &lean, flag(&args, "--measure"))?;
     let dag_path = need(&args, "--dag")?;
     let dag = dag::Dag::load(Path::new(&dag_path), Path::new(&ws.root))?;
@@ -143,6 +180,7 @@ fn main() -> Result<()> {
         Ok(p)
     };
     let events = arg(&args, "--events");
+    let trace = arg(&args, "--trace");
     let n = || -> Result<usize> {
         Ok(arg(&args, "--n")
             .map(|n| n.parse())
@@ -160,13 +198,13 @@ fn main() -> Result<()> {
             let modules = dag.modules.iter().cloned().collect();
             let events = events.unwrap_or_else(|| "manager.jsonl".into());
             match p {
-                1 => paradigm1::manager(listen, workers, modules, events, hello),
-                2 => paradigm2::manager(listen, workers, modules, events, hello),
+                1 => paradigm1::manager(listen, workers, modules, events, hello, trace),
+                2 => paradigm2::manager(listen, workers, modules, events, hello, trace),
                 _ => {
                     // the doc's t = 0.1 s unless overridden
                     let t =
                         Duration::from_secs_f64(arg(&args, "--t").map_or(Ok(0.1), |t| t.parse())?);
-                    paradigm3::manager(listen, workers, modules, events, t, hello)
+                    paradigm3::manager(listen, workers, modules, events, t, hello, trace)
                 }
             }
         }
@@ -184,6 +222,7 @@ fn main() -> Result<()> {
                 dag,
                 ws,
                 hello,
+                trace,
             };
             match p {
                 1 => {
@@ -210,13 +249,14 @@ fn main() -> Result<()> {
                     costs,
                     events,
                     hello,
+                    trace,
                 },
                 dag,
                 ws,
             )
         }
         _ => bail!(
-            "usage: distrilake dag|manager|worker|peer ... (see the module doc in src/main.rs)"
+            "usage: distrilake dag|costs|trace|manager|worker|peer ... (see the module doc in src/main.rs)"
         ),
     }
 }
