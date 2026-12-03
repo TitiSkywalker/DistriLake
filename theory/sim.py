@@ -384,7 +384,10 @@ def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window):
         "parallelism": (W / CP) if CP else INF,
         "makespan_s": makespan,
         "speedup_vs_serial": (W / makespan) if makespan else INF,
-        "utilization": (W / (makespan * workers)) if makespan else 0.0,
+        # compile-seconds per node per second: how many cores a node kept busy (1..n)
+        "cores_per_node": (W / (makespan * workers)) if makespan else 0.0,
+        # share of the nodes x n slots that were compiling
+        "slot_utilization": (W / (makespan * workers * s.n)) if makespan else 0.0,
         "busy": {f"n{v}": (s.busy[v] / makespan if makespan else 0.0) for v in s.ids},
         "trace": s.trace,
         "ids": s.ids,
@@ -420,11 +423,12 @@ def selftest():
 
 def table(rows):
     print(f"{'nodes':>6} {'proto':>6} {'n':>3} {'makespan s':>11} {'speedup':>8} "
-          f"{'util':>6} {'parallelism':>12}")
+          f"{'cores/node':>11} {'slots':>6} {'parallelism':>12}")
     for r in rows:
         print(f"{r['nodes']:>6} {'v%d' % r['protocol']:>6} {r['n']:>3} "
               f"{r['makespan_s']:>11.1f} {r['speedup_vs_serial']:>7.2f}x "
-              f"{r['utilization']:>5.0%} {r['parallelism']:>12.1f}")
+              f"{r['cores_per_node']:>11.2f} {r['slot_utilization']:>5.0%} "
+              f"{r['parallelism']:>12.1f}")
 
 
 def load_config(path):
