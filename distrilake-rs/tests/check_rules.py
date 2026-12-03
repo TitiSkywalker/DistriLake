@@ -1,4 +1,4 @@
-"""Check a finished e2e run against the rules of theory/formalization.md, from its event logs.
+"""Check a finished e2e run against the rules of theory/protocol.md, from its event logs.
 
 usage: check_rules.py p1|p2|p3 RUNDIR NMODS N [COSTS.json]   (manager.jsonl + n<i>.jsonl)
        check_rules.py p4       RUNDIR NMODS N COSTS.json      (n<i>.jsonl only)
@@ -59,7 +59,7 @@ def central(kind, d, nmods, n, costs):
             best = min(cands.items(), key=lambda kv: (kv[1], kv[0]))[0]
             assert a["node"] == best, f"{a['m']}: assigned {a['node']}, least-workload candidate {best} of {cands}"
             assert sorted(a["refused"]) == sorted(set(cands) - {a["node"]}), f"{a['m']}: refused {a['refused']} of {cands}"
-        assert all(e.get("workload") is not None for e in reqs), "paradigm 3 request without workload"
+        assert all(e.get("workload") is not None for e in reqs), "protocol 3 request without workload"
     builders = sorted({e["node"] for e in built})
     print(f"{kind} {d.name}: {nmods} built once, assignments follow the rule, "
           f"running+open <= n={n} (peaks {peaks}), builders {builders}")

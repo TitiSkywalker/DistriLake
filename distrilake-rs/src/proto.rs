@@ -1,4 +1,4 @@
-//! Wire format shared by every paradigm: a message is a JSON header frame, optionally followed
+//! Wire format shared by every protocol: a message is a JSON header frame, optionally followed
 //! by one bundle frame. A frame is [u64 little-endian length][bytes].
 //!
 //! Every connection starts with a hello from the dialing node, checked by the listener:
@@ -7,14 +7,14 @@
 //! same w(v)); `token` is the optional shared secret (--token / DISTRILAKE_TOKEN). The token is
 //! sent in clear: it keeps stray or misconfigured processes out, it is not encryption.
 //!
-//! Paradigms 1-3, worker <-> manager:
+//! Protocols 1-3, worker <-> manager:
 //!   worker  -> manager  {"op":"request","m":v[,"workload":W]}  worker holds every bundle v imports
 //!   manager -> worker   {"op":"build","m":v}                 v is assigned to this worker
 //!   manager -> worker   {"op":"refuse","m":v}                v is assigned to another worker
 //!   worker  -> manager  {"op":"done","m":v,"rc","instr_u","instr_k","seconds","log"} + b(v)
 //!   manager -> worker   {"op":"bundle","m":v} + b(v)         pushed to every other worker
 //!   manager -> worker   {"op":"finish","ok":bool}            every module is built (or one failed)
-//! Paradigm 4, worker <-> worker: see paradigm4.rs (vote, bundle, complete).
+//! Protocol 4, worker <-> worker: see protocol4.rs (vote, bundle, complete).
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
 //! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every

@@ -1,8 +1,8 @@
-//! Paradigm 2: Centralized Multiple FCFS (theory/formalization.md).
+//! Protocol 2: Centralized Multiple FCFS (theory/protocol.md).
 //!
 //! * Worker: compiles up to `n` modules at a time; it sends a request only while its running
 //!   jobs plus its open (unresolved) requests number fewer than `n`.
-//! * Manager: as in paradigm 1, FCFS with explicit refusal of later requests for the same module.
+//! * Manager: as in protocol 1, FCFS with explicit refusal of later requests for the same module.
 //! * The builder returns b(v) to the manager, which pushes it to every other worker.
 
 use std::collections::BTreeSet;
@@ -27,7 +27,7 @@ pub fn manager(
         events,
         policy: manager::Policy::Fcfs,
         hello,
-        paradigm: 2,
+        protocol: 2,
         trace,
     })
 }
@@ -50,7 +50,7 @@ pub fn worker(inputs: Inputs, n: usize) -> Result<()> {
             n,
             costs: None,
             hello,
-            paradigm: 2,
+            protocol: 2,
             trace,
         },
         dag,

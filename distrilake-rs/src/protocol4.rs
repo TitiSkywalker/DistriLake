@@ -1,5 +1,5 @@
-//! Paradigm 4: Distributed Weighted Scheduling (theory/formalization.md). No manager; all of
-//! this paradigm is in this file.
+//! Protocol 4: Distributed Weighted Scheduling (theory/protocol.md). No manager; all of
+//! this protocol is in this file.
 //!
 //! N workers, indices 1..N, fully connected (worker i dials every j < i). Each worker:
 //! * tracks the bundles it holds; v is ready once it holds b(u) for every import u of v;
@@ -128,7 +128,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let ws = Arc::new(ws);
     let mut trace = Trace::open(cfg.trace.as_deref(), me)?;
     trace.write(
-        json!({"ev": "run", "role": "peer", "paradigm": 4, "n": cfg.n,
+        json!({"ev": "run", "role": "peer", "protocol": 4, "n": cfg.n,
                        "workers": n_peers, "modules": dag.modules.len()}),
     );
     let mut events = cfg

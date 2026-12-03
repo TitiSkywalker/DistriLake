@@ -9,7 +9,7 @@ import json
 import sys
 from collections import Counter
 
-path, nmods, paradigm, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+path, nmods, protocol, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 ev = [json.loads(line) for line in open(path)]
 
 run = [e for e in ev if e["ev"] == "run"]
@@ -19,7 +19,7 @@ assert run["t"] == 0, "the run line must sit at t = 0"
 nodes = set(run["nodes"])
 assert len(nodes) == workers == len(run["slots"]), f"{len(nodes)} nodes, {len(run['slots'])} slots, want {workers}"
 assert run["modules"] == nmods, f"{run['modules']} modules in the run line, want {nmods}"
-assert run["paradigm"] == paradigm, f"paradigm {run['paradigm']}, want {paradigm}"
+assert run["protocol"] == protocol, f"protocol {run['protocol']}, want {protocol}"
 
 claims = {e["m"]: e for e in ev if e["ev"] == "claim"}
 puts = {e["m"]: e for e in ev if e["ev"] == "put"}
@@ -53,4 +53,4 @@ ts = [e["t"] for e in ev]
 assert ts == sorted(ts), "the trace is not sorted by time"
 assert any(e["ev"] == "finish" for e in ev), "no finish record"
 print(f"trace {path}: {nmods} modules, {len(gets)} transfers, run sorted over {workers} nodes, "
-      f"paradigm {paradigm}, measure {run['measure']}")
+      f"protocol {protocol}, measure {run['measure']}")

@@ -1,4 +1,4 @@
-//! distrilake: distributed Lean builds, paradigms 1-4 of theory/formalization.md.
+//! distrilake: distributed Lean builds, protocols 1-4 of theory/protocol.md.
 //!
 //! The inputs of every node are the Lean project (`--root`), its DAG (`--dag DAG.json`) and
 //! w(v), the instructions to compile each module (`--costs COSTS.json`).
@@ -9,10 +9,10 @@
 //!     w(v) of every module: one `lean` per module under `perf stat` (instructions:u + :k),
 //!     in dependency order, J compiles at a time (default 1), into the workspace's .lake/build.
 //!
-//! Paradigms 1-3 (one manager + N workers):
-//!   distrilake manager --paradigm P --root DIR --dag DAG.json --costs W.json --workers N
+//! Protocols 1-3 (one manager + N workers):
+//!   distrilake manager --protocol P --root DIR --dag DAG.json --costs W.json --workers N
 //!                      [--listen ADDR] [--t SECONDS] [--events E.jsonl] [--token T]
-//!   distrilake worker  --paradigm P --root DIR --dag DAG.json --costs W.json --node I
+//!   distrilake worker  --protocol P --root DIR --dag DAG.json --costs W.json --node I
 //!                      --manager ADDR [--n JOBS] [--lean PATH] [--events E.jsonl]
 //!                      [--measure] [--token T]
 //!     P = 1: single FCFS (n = 1)
@@ -20,7 +20,7 @@
 //!     P = 3: weighted scheduling (--n, manager --t, default 0.1 s)
 //!   Worker indices I are 2..N+1 (node 1 is the manager).
 //!
-//! Paradigm 4 (N workers, no manager):
+//! Protocol 4 (N workers, no manager):
 //!   distrilake peer --root DIR --dag DAG.json --costs W.json --node I
 //!                   --peers ADDR1,ADDR2,... [--n JOBS] [--lean PATH] [--events E.jsonl]
 //!                   [--measure] [--token T]
@@ -30,8 +30,8 @@
 //!   {"P": ["P.A", "P.B"], "P.A": [], "P.B": []}
 //! (the form {"P": {"deps": [...]}} is accepted too; `distrilake dag` writes the first form).
 //! Traces (any node): --trace FILE writes that node's trace; merge one run's node traces with
-//!   distrilake trace OUT.jsonl MANAGER_TRACE WORKER_TRACE...     (paradigms 1-3)
-//!   distrilake trace OUT.jsonl PEER_TRACE...                     (paradigm 4)
+//!   distrilake trace OUT.jsonl MANAGER_TRACE WORKER_TRACE...     (protocols 1-3)
+//!   distrilake trace OUT.jsonl PEER_TRACE...                     (protocol 4)
 //! and render OUT.jsonl with viz/timeline.py and viz/video.py (see src/trace.rs).
 //!
 //! COSTS.json maps the same modules to w(v) (instructions), e.g. from an earlier build; every
@@ -56,11 +56,11 @@ mod costs;
 mod dag;
 mod dlake;
 mod merge_trace;
-mod paradigm1;
-mod paradigm2;
-mod paradigm3;
-mod paradigm4;
 mod proto;
+mod protocol1;
+mod protocol2;
+mod protocol3;
+mod protocol4;
 mod trace;
 mod workspace;
 
@@ -185,10 +185,10 @@ fn main() -> Result<()> {
         project: None, // the legacy subcommands do not fingerprint the project; `dlake build` does
         token: token(&args),
     };
-    let paradigm = |args: &[String]| -> Result<u32> {
-        let p: u32 = need(args, "--paradigm")?.parse()?;
+    let protocol = |args: &[String]| -> Result<u32> {
+        let p: u32 = need(args, "--protocol")?.parse()?;
         if !(1..=3).contains(&p) {
-            bail!("--paradigm must be 1, 2 or 3 here (paradigm 4 is `distrilake peer`)");
+            bail!("--protocol must be 1, 2 or 3 here (protocol 4 is `distrilake peer`)");
         }
         Ok(p)
     };
@@ -202,7 +202,7 @@ fn main() -> Result<()> {
     };
     match args.get(1).map(String::as_str) {
         Some("manager") => {
-            let p = paradigm(&args)?;
+            let p = protocol(&args)?;
             let workers: usize = need(&args, "--workers")?.parse()?;
             if workers == 0 {
                 bail!("--workers must be at least 1");
@@ -211,18 +211,18 @@ fn main() -> Result<()> {
             let modules = dag.modules.iter().cloned().collect();
             let events = events.unwrap_or_else(|| "manager.jsonl".into());
             match p {
-                1 => paradigm1::manager(listen, workers, modules, events, hello, trace),
-                2 => paradigm2::manager(listen, workers, modules, events, hello, trace),
+                1 => protocol1::manager(listen, workers, modules, events, hello, trace),
+                2 => protocol2::manager(listen, workers, modules, events, hello, trace),
                 _ => {
                     // the doc's t = 0.1 s unless overridden
                     let t =
                         Duration::from_secs_f64(arg(&args, "--t").map_or(Ok(0.1), |t| t.parse())?);
-                    paradigm3::manager(listen, workers, modules, events, t, hello, trace)
+                    protocol3::manager(listen, workers, modules, events, t, hello, trace)
                 }
             }
         }
         Some("worker") => {
-            let p = paradigm(&args)?;
+            let p = protocol(&args)?;
             let node: usize = need(&args, "--node")?.parse()?;
             if node < 2 {
                 bail!("worker indices are 2..N+1 (node 1 is the manager)");
@@ -240,12 +240,12 @@ fn main() -> Result<()> {
             match p {
                 1 => {
                     if arg(&args, "--n").is_some_and(|n| n != "1") {
-                        bail!("paradigm 1 has n = 1");
+                        bail!("protocol 1 has n = 1");
                     }
-                    paradigm1::worker(inputs)
+                    protocol1::worker(inputs)
                 }
-                2 => paradigm2::worker(inputs, n()?),
-                _ => paradigm3::worker(inputs, n()?, costs),
+                2 => protocol2::worker(inputs, n()?),
+                _ => protocol3::worker(inputs, n()?, costs),
             }
         }
         Some("peer") => {
@@ -254,8 +254,8 @@ fn main() -> Result<()> {
                 .map(str::to_string)
                 .collect();
             let node = need(&args, "--node")?.parse()?;
-            paradigm4::run(
-                paradigm4::Config {
+            protocol4::run(
+                protocol4::Config {
                     node,
                     peers,
                     n: n()?,
@@ -484,9 +484,9 @@ fn build(args: &[String]) -> Result<()> {
         let listen = cfg.listen_addr();
         let w = cfg.worker_count();
         match cfg.protocol {
-            1 => paradigm1::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
-            2 => paradigm2::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
-            _ => paradigm3::manager(
+            1 => protocol1::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
+            2 => protocol2::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
+            _ => protocol3::manager(
                 listen,
                 w,
                 modules,
@@ -507,13 +507,13 @@ fn build(args: &[String]) -> Result<()> {
             trace: trace.clone(),
         };
         match cfg.protocol {
-            1 => paradigm1::worker(inputs)?,
-            2 => paradigm2::worker(inputs, cfg.n)?,
-            _ => paradigm3::worker(inputs, cfg.n, costs)?,
+            1 => protocol1::worker(inputs)?,
+            2 => protocol2::worker(inputs, cfg.n)?,
+            _ => protocol3::worker(inputs, cfg.n, costs)?,
         }
     } else {
-        paradigm4::run(
-            paradigm4::Config {
+        protocol4::run(
+            protocol4::Config {
                 node: cfg.id,
                 peers: cfg.peers.clone(),
                 n: cfg.n,

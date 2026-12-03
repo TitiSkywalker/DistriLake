@@ -4,7 +4,7 @@
 //! One `lean` per module under `perf stat -x, -e instructions:u,instructions:k` (the method of
 //! Treant's profiling: user + kernel instructions, all threads, one run — instruction counts do
 //! not depend on load, and Treant measured repeats agreeing to 0.02 %). w(v) = instr_u + instr_k,
-//! as in theory/formalization.md.
+//! as in theory/protocol.md.
 //!
 //! Modules are compiled in dependency order, `--jobs` at a time, into the workspace's own
 //! `.lake/build`, so every module's imports are present when it is compiled. Per-compile

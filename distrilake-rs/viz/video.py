@@ -8,7 +8,7 @@ worker -> store, downloads store -> worker, as squares of the same byte scale.
 Every event sits at its logged time; flights take FLIGHT build-seconds on screen
 (the real transfers took milliseconds and would be invisible).
 
-Transfers are drawn worker -> store -> worker. Paradigms 1-3: the store is the manager. Paradigm 4
+Transfers are drawn worker -> store -> worker. Protocols 1-3: the store is the manager. Protocol 4
 has no store; there the square stands for the network between peers.
 
 usage: video.py TRACE.jsonl OUT.mp4 [--speed 10] [--fps 30] [--start 0]
@@ -129,7 +129,7 @@ def main():
     nodes, claim, put, gets, run = load(a.events)
     nslots = max((run.get("slots") or {"": 8}).values())
     if a.title is None:
-        a.title = (f"DistriLake paradigm {run.get('paradigm', '?')}: {len(put):,} modules "
+        a.title = (f"DistriLake protocol {run.get('protocol', '?')}: {len(put):,} modules "
                    f"on {len(nodes)} workers x {nslots} slots")
     colors = {n: rgb(SERIES[i % len(SERIES)]) for i, n in enumerate(nodes)}
     total_bytes = sum(e["bytes"] for e in put.values())

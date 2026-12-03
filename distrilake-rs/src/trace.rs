@@ -5,7 +5,7 @@
 //! merges the files of one run into the event file the visualizers read (`viz/timeline.py`,
 //! `viz/video.py`), in the vocabulary of the earlier prototype:
 //!
-//!   {"ev":"run","paradigm":P,"nodes":["n2",...],"slots":{"n2":8,...},"modules":M,"measure":B,"t":0}
+//!   {"ev":"run","protocol":P,"nodes":["n2",...],"slots":{"n2":8,...},"modules":M,"measure":B,"t":0}
 //!   {"ev":"claim","m":v,"node":"n3","t":..}          compile of v starts on its builder
 //!   {"ev":"put","m":v,"node":"n3","bytes":..,"build_s":..,"instr_u":..,"instr_k":..,"rc":0,
 //!    "t_up0":..,"t":..}                              b(v) leaves the builder (t_up0 .. t)
@@ -13,13 +13,13 @@
 //!                                                   b(v) sent to n2 (t) .. installed there (t_end)
 //!   {"ev":"finish","ok":true,"t":..}
 //!
-//! `t` is seconds since the earliest `run` record. Paradigms 1-3: put = the upload to the
-//! manager as the manager received it, get = the manager's push. Paradigm 4: there is no
+//! `t` is seconds since the earliest `run` record. Protocols 1-3: put = the upload to the
+//! manager as the manager received it, get = the manager's push. Protocol 4: there is no
 //! store; put = b(v) is ready on the builder, get = the builder's send to that peer. Without
 //! `--measure`, instr_u/instr_k are 0 and the run line says "measure": false.
 //!
 //! Per-node records (what each node writes):
-//!   run      {role: manager|worker|peer, paradigm, node, n?, workers?, modules}
+//!   run      {role: manager|worker|peer, protocol, node, n?, workers?, modules}
 //!   compile  {m}                                   builder: lean starts
 //!   built    {m, rc, seconds, instr_u, instr_k, bytes}   builder: lean finished, b(v) packed
 //!   upload   {m, node, bytes, t0, t1}               manager: done(v) header .. bundle read
@@ -111,12 +111,12 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         .map(|r| r["ts"].as_f64().unwrap())
         .fold(f64::INFINITY, f64::min);
     let rel = |ts: f64| round6(ts - origin);
-    let paradigms: BTreeSet<u64> = runs.iter().filter_map(|r| r["paradigm"].as_u64()).collect();
+    let protocols: BTreeSet<u64> = runs.iter().filter_map(|r| r["protocol"].as_u64()).collect();
     ensure!(
-        paradigms.len() == 1,
-        "traces from different runs (paradigms {paradigms:?})"
+        protocols.len() == 1,
+        "traces from different runs (protocols {protocols:?})"
     );
-    let paradigm = *paradigms.iter().next().unwrap();
+    let protocol = *protocols.iter().next().unwrap();
     // builders: workers (1-3) or peers (4), with their n
     let mut slots: BTreeMap<u64, u64> = BTreeMap::new();
     let mut modules = 0;
@@ -219,7 +219,7 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
 
     let mut w = LineWriter::new(File::create(out).with_context(|| format!("creating {out}"))?);
     let run = json!({
-        "ev": "run", "paradigm": paradigm,
+        "ev": "run", "protocol": protocol,
         "nodes": slots.keys().map(|&i| node(i)).collect::<Vec<_>>(),
         "slots": slots.iter().map(|(&i, &n)| (node(i), json!(n))).collect::<serde_json::Map<_, _>>(),
         "modules": modules, "measure": measure, "t0_unix": origin, "t": 0.0,
@@ -271,7 +271,7 @@ mod tests {
         write(
             &m,
             &[
-                json!({"ev": "run", "role": "manager", "paradigm": 1, "workers": 2, "modules": 1, "ts": 100.0, "by": 1}),
+                json!({"ev": "run", "role": "manager", "protocol": 1, "workers": 2, "modules": 1, "ts": 100.0, "by": 1}),
                 json!({"ev": "upload", "m": "A", "node": 2, "bytes": 10, "t0": 101.0, "t1": 101.5, "ts": 101.5, "by": 1}),
                 json!({"ev": "send", "m": "A", "to": 3, "bytes": 10, "t0": 102.0, "t1": 102.1, "ts": 102.1, "by": 1}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 1}),
@@ -280,7 +280,7 @@ mod tests {
         write(
             &w2,
             &[
-                json!({"ev": "run", "role": "worker", "paradigm": 1, "n": 1, "modules": 1, "ts": 100.2, "by": 2}),
+                json!({"ev": "run", "role": "worker", "protocol": 1, "n": 1, "modules": 1, "ts": 100.2, "by": 2}),
                 json!({"ev": "compile", "m": "A", "ts": 100.5, "by": 2}),
                 json!({"ev": "built", "m": "A", "rc": 0, "seconds": 0.4, "instr_u": 7, "instr_k": 3, "bytes": 10, "ts": 100.9, "by": 2}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 2}),
@@ -289,7 +289,7 @@ mod tests {
         write(
             &w3,
             &[
-                json!({"ev": "run", "role": "worker", "paradigm": 1, "n": 1, "modules": 1, "ts": 100.1, "by": 3}),
+                json!({"ev": "run", "role": "worker", "protocol": 1, "n": 1, "modules": 1, "ts": 100.1, "by": 3}),
                 json!({"ev": "recv", "m": "A", "from": 1, "bytes": 10, "ts": 102.2, "by": 3}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 3}),
             ],
@@ -310,7 +310,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(ev[0]["ev"], "run");
-        assert_eq!(ev[0]["paradigm"], 1);
+        assert_eq!(ev[0]["protocol"], 1);
         assert_eq!(ev[0]["nodes"], json!(["n2", "n3"]));
         assert_eq!(ev[0]["measure"], true);
         let claim = ev.iter().find(|e| e["ev"] == "claim").unwrap();

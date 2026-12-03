@@ -1,13 +1,13 @@
-//! The manager node shared by paradigms 1–3 (theory/formalization.md); the paradigm files
-//! (paradigm1.rs .. paradigm3.rs) choose its `Policy`.
+//! The manager node shared by protocols 1–3 (theory/protocol.md); the protocol files
+//! (protocol1.rs .. protocol3.rs) choose its `Policy`.
 //!
 //! Keeps the global build state and decides who builds each module:
-//! * paradigms 1 and 2 (FCFS): the first request for v gets it; every later request for v is
+//! * protocols 1 and 2 (FCFS): the first request for v gets it; every later request for v is
 //!   explicitly refused.
-//! * paradigm 3 (weighted): after the first request for v arrives, wait at most `t` for other
+//! * protocol 3 (weighted): after the first request for v arrives, wait at most `t` for other
 //!   requests, then assign v to the requester with the least attached workload `sum(w(v))`
 //!   and explicitly refuse the others. Requests for v after that are refused too.
-//!   Not fixed by the doc: ties go to the smaller node index (as in paradigm 4), and the
+//!   Not fixed by the doc: ties go to the smaller node index (as in protocol 4), and the
 //!   manager decides before `t` if every worker has already requested v.
 //!
 //! When a worker returns b(v), the manager pushes it to every other worker, so every node ends
@@ -55,9 +55,9 @@ enum Msg {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Policy {
-    /// paradigms 1 and 2
+    /// protocols 1 and 2
     Fcfs,
-    /// paradigm 3, with timeout t
+    /// protocol 3, with timeout t
     Weighted(Duration),
 }
 
@@ -69,8 +69,8 @@ pub struct Config {
     pub events: String,
     pub policy: Policy,
     pub hello: Hello,
-    /// paradigm number, for the trace
-    pub paradigm: u32,
+    /// protocol number, for the trace
+    pub protocol: u32,
     pub trace: Option<String>,
 }
 
@@ -102,7 +102,7 @@ fn assign(
     Ok(())
 }
 
-/// Paradigm 3: the candidate with the least attached workload wins, ties to the smaller index.
+/// Protocol 3: the candidate with the least attached workload wins, ties to the smaller index.
 fn decide(
     m: &str,
     cands: &[(usize, u64)],
@@ -122,7 +122,7 @@ fn decide(
     assign(m, winner, &losers, owner, out, log)
 }
 
-/// Candidates for one module while the paradigm-3 timeout runs.
+/// Candidates for one module while the protocol-3 timeout runs.
 struct Window {
     deadline: Instant,
     cands: Vec<(usize, u64)>, // (node, attached workload)
@@ -158,7 +158,7 @@ pub fn run(cfg: Config) -> Result<()> {
     drop(tx);
     let mut trace = Trace::open(cfg.trace.as_deref(), 1)?;
     trace.write(
-        json!({"ev": "run", "role": "manager", "paradigm": cfg.paradigm,
+        json!({"ev": "run", "role": "manager", "protocol": cfg.protocol,
                        "workers": cfg.workers, "modules": cfg.modules.len()}),
     );
     let t0 = Instant::now();
@@ -182,13 +182,13 @@ pub fn run(cfg: Config) -> Result<()> {
 
     let mut owner: BTreeMap<String, usize> = BTreeMap::new(); // who builds each assigned module
     let mut done: BTreeSet<String> = BTreeSet::new(); // modules whose b(v) has been returned
-    let mut windows: BTreeMap<String, Window> = BTreeMap::new(); // paradigm 3, undecided modules
+    let mut windows: BTreeMap<String, Window> = BTreeMap::new(); // protocol 3, undecided modules
     let mut built = 0;
     let result = loop {
         if built == cfg.modules.len() {
             break Ok(());
         }
-        // paradigm 3: decide every window whose timeout has passed
+        // protocol 3: decide every window whose timeout has passed
         let now = Instant::now();
         let due: Vec<String> = windows
             .iter()
@@ -237,7 +237,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     Policy::Fcfs => assign(&m, node, &[], &mut owner, &mut out, &mut log)?,
                     Policy::Weighted(t) => {
                         let wl = workload.with_context(|| {
-                            format!("paradigm 3: request for {m} without workload")
+                            format!("protocol 3: request for {m} without workload")
                         })?;
                         let w = windows.entry(m.clone()).or_insert_with(|| Window {
                             deadline: Instant::now() + t,

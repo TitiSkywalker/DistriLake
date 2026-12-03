@@ -1,4 +1,4 @@
-//! Paradigm 1: Centralized Single FCFS (theory/formalization.md).
+//! Protocol 1: Centralized Single FCFS (theory/protocol.md).
 //!
 //! * Worker: at most one request outstanding (n = 1); it requests its oldest ready module and
 //!   sends the next request only once the previous one is resolved (refused, or granted and
@@ -29,7 +29,7 @@ pub fn manager(
         events,
         policy: manager::Policy::Fcfs,
         hello,
-        paradigm: 1,
+        protocol: 1,
         trace,
     })
 }
@@ -52,7 +52,7 @@ pub fn worker(inputs: Inputs) -> Result<()> {
             n: 1,
             costs: None,
             hello,
-            paradigm: 1,
+            protocol: 1,
             trace,
         },
         dag,

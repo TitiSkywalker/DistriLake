@@ -1,4 +1,4 @@
-//! Helpers shared by every paradigm: local readiness tracking, and opening connections with
+//! Helpers shared by every protocol: local readiness tracking, and opening connections with
 //! the hello handshake (see proto.rs).
 
 use std::collections::{BTreeMap, BTreeSet};

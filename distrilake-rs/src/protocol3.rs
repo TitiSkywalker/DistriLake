@@ -1,6 +1,6 @@
-//! Paradigm 3: Centralized Weighted Scheduling (theory/formalization.md).
+//! Protocol 3: Centralized Weighted Scheduling (theory/protocol.md).
 //!
-//! * Worker: as in paradigm 2 (running jobs + open requests < `n`); each request carries the
+//! * Worker: as in protocol 2 (running jobs + open requests < `n`); each request carries the
 //!   worker's workload, the sum of w(v) over its running jobs.
 //! * Manager: after the first request for v, wait at most `t` for other requests (decide earlier
 //!   if every worker has requested v); assign v to the requester with the least workload (ties
@@ -31,7 +31,7 @@ pub fn manager(
         events,
         policy: manager::Policy::Weighted(t),
         hello,
-        paradigm: 3,
+        protocol: 3,
         trace,
     })
 }
@@ -54,7 +54,7 @@ pub fn worker(inputs: Inputs, n: usize, costs: BTreeMap<String, u64>) -> Result<
             n,
             costs: Some(costs),
             hello,
-            paradigm: 3,
+            protocol: 3,
             trace,
         },
         dag,

@@ -87,7 +87,7 @@ def main():
         per = (run.get("slots") or {}).values()
         a.slots = max(per) if per else 8
     if a.title is None:
-        a.title = (f"DistriLake paradigm {run.get('paradigm', '?')}: {len(jobs):,} modules "
+        a.title = (f"DistriLake protocol {run.get('protocol', '?')}: {len(jobs):,} modules "
                    f"on {len(nodes)} workers x {a.slots} slots")
     t0 = 0.0
     t1 = max(j["end"] for j in jobs) + 5

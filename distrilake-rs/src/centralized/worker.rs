@@ -1,13 +1,13 @@
-//! The worker node shared by paradigms 1–3 (theory/formalization.md), talking to the manager;
-//! the paradigm files (paradigm1.rs .. paradigm3.rs) choose `n` and whether requests carry a
+//! The worker node shared by protocols 1–3 (theory/protocol.md), talking to the manager;
+//! the protocol files (protocol1.rs .. protocol3.rs) choose `n` and whether requests carry a
 //! workload.
 //!
 //! A worker holds the DAG and tracks which bundles it has locally. A module v is ready once the
 //! worker holds the bundles of all of v's imports; ready modules wait in a local FIFO. The worker
 //! requests its oldest ready module only while its running jobs plus its open requests number
-//! fewer than `n` (paradigm 1: n = 1). A request is open until the manager refuses it or grants
+//! fewer than `n` (protocol 1: n = 1). A request is open until the manager refuses it or grants
 //! it; a granted module is built at once and counts as a running job until its build finishes.
-//! In paradigm 3 each request carries the worker's workload: the sum of w(v) over its running
+//! In protocol 3 each request carries the worker's workload: the sum of w(v) over its running
 //! jobs. Bundles of modules built elsewhere arrive pushed by the manager.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -39,13 +39,13 @@ pub struct Config {
     pub manager: String,
     pub node: usize,
     pub events: Option<String>,
-    /// at most n running jobs + open requests (paradigm 1: 1)
+    /// at most n running jobs + open requests (protocol 1: 1)
     pub n: usize,
-    /// paradigm 3: w(v) per module, attached to requests as the running jobs' sum
+    /// protocol 3: w(v) per module, attached to requests as the running jobs' sum
     pub costs: Option<BTreeMap<String, u64>>,
     pub hello: Hello,
-    /// paradigm number, for the trace
-    pub paradigm: u32,
+    /// protocol number, for the trace
+    pub protocol: u32,
     pub trace: Option<String>,
 }
 
@@ -78,7 +78,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let ws = Arc::new(ws);
     let mut trace = Trace::open(cfg.trace.as_deref(), cfg.node)?;
     trace.write(
-        json!({"ev": "run", "role": "worker", "paradigm": cfg.paradigm, "n": cfg.n,
+        json!({"ev": "run", "role": "worker", "protocol": cfg.protocol, "n": cfg.n,
                        "modules": dag.modules.len()}),
     );
     let mut events = cfg
