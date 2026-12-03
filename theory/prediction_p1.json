@@ -1,0 +1,70 @@
+{
+ "paradigm1_N3": {
+  "T_idle_s": 1551,
+  "builders": [
+   2657
+  ]
+ },
+ "paradigm1_N5": {
+  "T_idle_s": 1551,
+  "builders": [
+   2657
+  ]
+ },
+ "paradigm1_N9": {
+  "T_idle_s": 1551,
+  "builders": [
+   2657
+  ]
+ },
+ "slots8_push_N3": {
+  "T_idle_s": 1250,
+  "builders": [
+   1762,
+   895
+  ]
+ },
+ "slots8_push_N5": {
+  "T_idle_s": 1249,
+  "builders": [
+   1895,
+   762
+  ]
+ },
+ "slots8_push_N9": {
+  "T_idle_s": 1249,
+  "builders": [
+   1840,
+   817
+  ]
+ },
+ "remedy3_N3": {
+  "T_idle_s": 828,
+  "builders": [
+   1397,
+   1260
+  ]
+ },
+ "remedy3_N5": {
+  "T_idle_s": 607,
+  "builders": [
+   814,
+   668,
+   633,
+   542
+  ]
+ },
+ "remedy3_N9": {
+  "T_idle_s": 545,
+  "builders": [
+   595,
+   445,
+   429,
+   332,
+   327,
+   326,
+   105,
+   98
+  ]
+ }
+}
