@@ -55,6 +55,19 @@ and `subdomain` gives each peer the name `dl-<RUN>-peers-i.dl-<RUN>`, which is w
 Node indices: v1–v3 workers are `id = JOB_COMPLETION_INDEX + 2` (2..N+1); v4 peers are
 `id = JOB_COMPLETION_INDEX + 1` (1..N).
 
+**Predict first.** `theory/sim.py` runs the same `.dlake` through the protocol model with no
+timing at all, so its numbers are reproducible on a shared machine:
+
+```bash
+python3 theory/sim.py PROJECT.dlake --protocol 1 --workers 8 --sweep 1,2,4,8
+python3 theory/sim.py --config config.toml          # protocol/workers/n/t from a real config
+python3 theory/sim.py PROJECT.dlake --protocol 4 --workers 8 --sizes run.jsonl --trace plan.jsonl
+```
+
+`--sizes` takes bundle sizes from a previous run's events, `--trace` writes the plan in the
+visualizer's merged format. Use it as the deterministic curve and check a few points against
+real runs.
+
 ## Measurements
 
 Workers use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
