@@ -1,0 +1,5 @@
+name = "wide"
+defaultTargets = ["Wide"]
+
+[[lean_lib]]
+name = "Wide"

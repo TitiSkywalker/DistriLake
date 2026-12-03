@@ -20,15 +20,9 @@ The manager node has a coordinator with all global information. When multiple re
 After a node gains permission from manager node, it starts building module `v` immediately; its request is resolved when the build finishes. When it finishes, it sends `b(v)` to the manager node over the network. The manager then sends `b(v)` to all other nodes, so that each node has a full copy of the built project.
 
 ### Experiment
-Run with `N=8(+1)`, `k=8`, `B=1GB/s` on NavierStokes and Euler (2,659 modules), plus `N=2(+1)` and `N=4(+1)` to measure scaling:
+Run with `N=8(+1)`, `k=8`, `B=1GB/s` on NavierStokes and Euler:
 
-| workers | modules per worker | workers busy | makespan | predicted `w(v)/i` | speedup vs 2 workers (predicted) |
-|---|---|---|---|---|---|
-| 2 | 1,348 / 1,311 | 100 % | 4,237 s | 5,576 s | 1.00× |
-| 4 | 643–690 | 98 % | 2,076 s | 2,830 s | 2.04× (1.97×) |
-| 8 | 310–356 | 94 % | 1,176 s | 1,476 s | 3.60× (3.78×) |
-
-Every module is built exactly once and the work splits evenly. The prediction uses `w(v)` = user instructions and one core per compile (`i` = 6.45 G instructions/s). Measured times are a constant 0.73–0.80 of it, because a Lean compile uses about 1.2–1.3 cores (proofs are elaborated in parallel); the speedups don't depend on that factor and match within 2–5 %. Details: `theory/paradigm1_analysis.md`.
+TODO
 
 ## Paradigm 2: Centralized Multiple FCFS
 In the previous paradigm, each worker only compiles 1 module at a time. As a result, a fraction of `k` cores might be idle all the time. One simple fix is to allow each worker to compile `n` modules at one time. Each worker keeps itself occupied: it sends a request only while its running jobs plus its open (unresolved) requests number fewer than `n`. The manager still responds to each request in a FCFS fashion, and explicitly refuses the later requests for the same module.

@@ -1,87 +1,96 @@
 #!/bin/bash
-# End-to-end with real lean on tests/fixture (7 modules, no dependencies), one host:
-# manager + workers in separate workspace copies, for N = 2, 3, 5 (N counts the manager).
-# Checks: every module built exactly once (FCFS), one outstanding request per worker,
-# refusals; every worker ends with byte-identical
-# outputs for every module, instruction counts recorded, and a failing module stops the build.
+# End-to-end with real lean on tests/fixture (7 modules) and tests/wide (18), one host, every paradigm of
+# theory/formalization.md. Each run is checked against the doc's rules from its event logs
+# (tests/check_rules.py), not just "it finished".
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=$HERE/../target/release/distrilake
 LEAN=${LEAN:-/data/liguchan/.elan/toolchains/leanprover--lean4---v4.34.0-rc2/bin/lean}
+PY=${PY:-python3}
+FIXTURE=$HERE/fixture
 T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; [ -n "${KEEP:-}" ] || rm -rf $T' EXIT; echo "tmp $T"
-MODS=$(cd $HERE/fixture && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
+MODS=$(cd $FIXTURE && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
+# w(v) for paradigms 3 and 4: any positive numbers work; make Toy.D heavy
+COSTS=$T/costs.json
+echo "$MODS" | $PY -c 'import json,sys; print(json.dumps({m: (50 if m=="Toy.D" else 10) for m in sys.stdin.read().split()}))' > $COSTS
 
-run() {   # run N label -> 0 if the build succeeded
-  local N=$1 label=$2 port=$((23000 + RANDOM % 5000)); shift 2
-  for i in $(seq 1 $N); do rm -rf $T/$label/n$i; mkdir -p $T/$label; cp -r $HERE/fixture $T/$label/n$i; done
-  $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl \
-    2> $T/$label/manager.err &
-  local mp=$!
-  local ws=()
-  for i in $(seq 2 $N); do
-    $BIN worker --root $T/$label/n$i --node $i --manager 127.0.0.1:$port --lean $LEAN \
-      --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
+copies() {   # copies label count
+  for i in $(seq 1 $2); do mkdir -p $T/$1; cp -r $FIXTURE $T/$1/n$i; done
+}
+
+central() {   # central label paradigm workers [n] [t]  -> 0 if the build succeeded
+  local label=$1 p=$2 W=$3 n=${4:-} t=${5:-0.1} port=$((23000 + RANDOM % 5000))
+  copies $label $((W + 1))
+  $BIN manager --paradigm $p --root $T/$label/n1 --workers $W --listen 127.0.0.1:$port \
+    --events $T/$label/manager.jsonl --t $t 2> $T/$label/manager.err &
+  local mp=$! ws=()
+  for i in $(seq 2 $((W + 1))); do
+    $BIN worker --paradigm $p --root $T/$label/n$i --node $i --manager 127.0.0.1:$port --lean $LEAN \
+      ${n:+--n $n} --costs $COSTS --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
     ws+=($!)
   done
   local rc=0
   wait $mp || rc=$?
-  for p in "${ws[@]}"; do wait $p || true; done
+  for p in "${ws[@]}"; do wait $p || rc=$?; done
   return $rc
 }
 
-for N in 2 3 5; do
-  run $N ok$N || { cat $T/ok$N/*.err; echo "N=$N: build failed"; exit 1; }
-  dones=$(grep -c '"ev":"done"' $T/ok$N/manager.jsonl)
-  [ "$dones" = "$NMODS" ] || { echo "N=$N: $dones builds, want $NMODS (each exactly once)"; exit 1; }
-  [ "$(grep '"ev":"done"' $T/ok$N/manager.jsonl | grep -o '"m":"[^"]*"' | sort -u | wc -l)" = "$NMODS" ] \
-    || { echo "N=$N: a module was built twice"; exit 1; }
-  grep '"ev":"done"' $T/ok$N/manager.jsonl | grep -q '"instr_u":0' && { echo "N=$N: missing instruction count"; exit 1; }
+peers() {   # peers label workers n  -> 0 if the build succeeded
+  local label=$1 W=$2 n=$3 base=$((26000 + RANDOM % 3000)) addrs="" ps=()
+  copies $label $W
+  for i in $(seq 1 $W); do addrs="$addrs${addrs:+,}127.0.0.1:$((base + i))"; done
+  for i in $(seq 1 $W); do
+    $BIN peer --root $T/$label/n$i --node $i --peers $addrs --n $n --costs $COSTS --lean $LEAN \
+      --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
+    ps+=($!)
+  done
+  local rc=0
+  for p in "${ps[@]}"; do wait $p || rc=$?; done
+  return $rc
+}
+
+ok_or_die() { "$@" || { tail -3 $T/$2/*.err; echo "$2: build failed"; exit 1; }; }
+
+same_outputs() {   # same_outputs label first last
   for m in $MODS; do
     f=.lake/build/lib/lean/${m//.//}.olean
-    for i in $(seq 3 $N); do
-      cmp -s $T/ok$N/n2/$f $T/ok$N/n$i/$f || { echo "N=$N: $m differs between n2 and n$i"; exit 1; }
+    for i in $(seq $(($2 + 1)) $3); do
+      cmp -s $T/$1/n$2/$f $T/$1/n$i/$f || { echo "$1: $m differs between n$2 and n$i"; exit 1; }
     done
   done
-  pushes=$(grep -c '"ev":"push"' $T/ok$N/manager.jsonl || true)
-  [ "$pushes" = $(( NMODS * (N - 2) )) ] || { echo "N=$N: $pushes pushes, want $(( NMODS * (N - 2) ))"; exit 1; }
-  echo "N=$N ok: $NMODS modules built once, pushed to $((N - 2)) other workers each; builders: $(grep '"granted":true' $T/ok$N/manager.jsonl | grep -o '"node":[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
-done
+}
 
-# one request at a time + refusal: every worker holds at most one outstanding request, and
-# at N = 3 both workers must build something (the refused one moves on)
-for N in 3 5; do
-  for i in $(seq 2 $N); do
-    python3 - $T/ok$N/n$i.jsonl <<'PY' || exit 1
-import json, sys
-out = 0
-for l in open(sys.argv[1]):
-    e = json.loads(l)
-    if e["ev"] == "request":
-        out += 1
-        assert out == 1, f"{sys.argv[1]}: second request while one is outstanding ({e['m']})"
-    elif e["ev"] in ("refused", "built"):
-        out -= 1
-PY
-  done
-done
-echo "one outstanding request per worker: ok"
-nb=$(grep '"granted":true' $T/ok3/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l)
-nr=$(grep -c '"granted":false' $T/ok3/manager.jsonl || true)
-echo "N=3: $nr refusals, builds spread over $nb workers"
+check() { $PY $HERE/check_rules.py "$@" || exit 1; }
 
-# the outputs are a valid Lake build: lake accepts them without rebuilding (needs lake)
-LAKE=$(dirname $LEAN)/lake
-if [ -x "$LAKE" ]; then
-  (cd $T/ok3/n2 && $LAKE build --no-build Toy > $T/lake.out 2>&1) && echo "lake --no-build on a worker: ok" \
-    || echo "note: lake --no-build rejects the outputs (no Lake traces were written): $(tail -1 $T/lake.out)"
-fi
+for W in 1 2 4; do ok_or_die central p1_w$W 1 $W; same_outputs p1_w$W 2 $((W + 1)); check p1 $T/p1_w$W $NMODS 1; done
+for W in 2 4; do ok_or_die central p2_w$W 2 $W 3; same_outputs p2_w$W 2 $((W + 1)); check p2 $T/p2_w$W $NMODS 3; done
+for W in 2 4; do ok_or_die central p3_w$W 3 $W 3 0.05; same_outputs p3_w$W 2 $((W + 1)); check p3 $T/p3_w$W $NMODS 3 $COSTS; done
+for W in 1 2 4; do ok_or_die peers p4_w$W $W 3; same_outputs p4_w$W 1 $W; check p4 $T/p4_w$W $NMODS 3 $COSTS; done
 
-# a module that fails to compile stops the build with an error
-cp -r $HERE/fixture $T/broken
-echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $T/broken/Toy/C.lean
-HERE_SAVE=$HERE; HERE=$T/broken_parent; mkdir -p $HERE; mv $T/broken $HERE/fixture
-if run 3 bad; then echo "broken build reported success"; exit 1; fi
+# wide DAG (1 root + 16 independent modules + 1 top): with n = 3 and 4 workers no single
+# worker can hold all the ready work, so paradigms 2-4 must use more than one builder
+FIXTURE=$HERE/wide
+MODS=$(cd $FIXTURE && find Wide Wide.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
+NMODS=$(echo "$MODS" | wc -l)
+COSTS=$T/wcosts.json
+echo "$MODS" | $PY -c 'import json,sys; ms=sys.stdin.read().split(); print(json.dumps({m: 10 + 7 * i for i, m in enumerate(ms)}))' > $COSTS
+spread() {   # spread label kind  -> at least 2 distinct builders
+  local nb
+  if [ "$2" = p4 ]; then nb=$(for f in $T/$1/n*.jsonl; do grep -q '"ev":"built"' $f && echo x; done | wc -l)
+  else nb=$(grep '"ev":"done"' $T/$1/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l); fi
+  [ "$nb" -ge 2 ] || { echo "$1: all $NMODS modules built by one worker"; exit 1; }
+  echo "  $1: $nb workers built modules"
+}
+ok_or_die central w2 2 4 3; same_outputs w2 2 5; check p2 $T/w2 $NMODS 3; spread w2 p2
+ok_or_die central w3 3 4 3 0.05; same_outputs w3 2 5; check p3 $T/w3 $NMODS 3 $COSTS; spread w3 p3
+ok_or_die peers w4 4 3; same_outputs w4 1 4; check p4 $T/w4 $NMODS 3 $COSTS; spread w4 p4
+
+# a module that fails to compile stops the build with an error (paradigm 1)
+mkdir -p $T/broken; cp -r $HERE/fixture $T/broken/fixture
+echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $T/broken/fixture/Toy/C.lean
+FIXTURE=$T/broken/fixture
+if central bad 1 2; then echo "broken build reported success"; exit 1; fi
 grep -q 'Toy.C failed' $T/bad/manager.err || { cat $T/bad/manager.err; echo "failure not reported"; exit 1; }
 echo "failing module: build stops with an error naming Toy.C"
 echo "e2e: ok"
