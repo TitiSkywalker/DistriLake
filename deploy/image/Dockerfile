@@ -17,4 +17,6 @@ COPY toolchain/ /opt/elan/toolchains/
 ENV LEAN=/opt/elan/toolchains/leanprover--lean4---v4.34.0-rc2/bin/lean
 
 COPY distrilake /usr/local/bin/distrilake
-ENTRYPOINT ["/usr/local/bin/distrilake"]
+# `dlake` is the command name of theory/design.md; the Cargo binary keeps its old name
+RUN ln -s /usr/local/bin/distrilake /usr/local/bin/dlake
+ENTRYPOINT ["/usr/local/bin/dlake"]

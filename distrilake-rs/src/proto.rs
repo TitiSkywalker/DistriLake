@@ -74,12 +74,16 @@ pub fn recv_header(r: &mut impl Read) -> Result<Value> {
 pub struct Hello {
     pub dag: String,
     pub costs: Option<String>,
+    /// fingerprint of the whole project (`dlake::fingerprint`). A node that sends one requires
+    /// the same one; the legacy `worker`/`peer` links send none and are not compared.
+    pub project: Option<String>,
     pub token: Option<String>,
 }
 
 impl Hello {
     pub fn header(&self, node: usize) -> Value {
-        json!({"op": "hello", "node": node, "dag": self.dag, "costs": self.costs, "token": self.token})
+        json!({"op": "hello", "node": node, "dag": self.dag, "costs": self.costs,
+               "project": self.project, "token": self.token})
     }
 
     /// Check a received hello; returns the sender's node index.
@@ -100,6 +104,13 @@ impl Hello {
             h["costs"].as_str() == self.costs.as_deref(),
             "node {node} has different costs w(v)"
         );
+        if let Some(project) = &self.project {
+            ensure!(
+                h["project"].as_str() == Some(project.as_str()),
+                "node {node} has a different Lean project (fingerprint {project} here, {} there)",
+                h["project"]
+            );
+        }
         Ok(node)
     }
 }
@@ -225,6 +236,7 @@ mod tests {
         let me = Hello {
             dag: "a".into(),
             costs: Some("c".into()),
+            project: Some("p".into()),
             token: Some("t".into()),
         };
         assert_eq!(me.check(&me.header(3)).unwrap(), 3);

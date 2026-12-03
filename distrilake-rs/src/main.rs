@@ -51,8 +51,11 @@
 
 mod centralized;
 mod common;
+mod config;
 mod costs;
 mod dag;
+mod dlake;
+mod merge_trace;
 mod paradigm1;
 mod paradigm2;
 mod paradigm3;
@@ -61,7 +64,8 @@ mod proto;
 mod trace;
 mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,6 +128,13 @@ fn main() -> Result<()> {
         };
         return trace::merge(inputs, out);
     }
+    // dlake profile|check|build CONFIG ... (theory/design.md); config.toml carries every input
+    match args.get(1).map(String::as_str) {
+        Some("profile") => return profile(&args),
+        Some("check") => return check(&args),
+        Some("build") => return build(&args),
+        _ => {}
+    }
     let root = PathBuf::from(need(&args, "--root")?);
     let lean = arg(&args, "--lean")
         .map(PathBuf::from)
@@ -152,15 +163,16 @@ fn main() -> Result<()> {
             .map(|j| j.parse())
             .transpose()?
             .unwrap_or(1);
-        return costs::run(
+        costs::run(
             ws,
             &dag,
             costs::Config {
                 jobs,
-                out: need(&args, "--out")?,
+                out: Some(need(&args, "--out")?),
                 events: arg(&args, "--events"),
             },
-        );
+        )?;
+        return Ok(());
     }
 
     let ws = workspace::Workspace::open(&root, &lean, flag(&args, "--measure"))?;
@@ -170,6 +182,7 @@ fn main() -> Result<()> {
     let hello = Hello {
         dag: dag.fingerprint(),
         costs: Some(dag::fingerprint(serde_json::to_string(&costs)?.as_bytes())),
+        project: None, // the legacy subcommands do not fingerprint the project; `dlake build` does
         token: token(&args),
     };
     let paradigm = |args: &[String]| -> Result<u32> {
@@ -256,7 +269,283 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "usage: distrilake dag|costs|trace|manager|worker|peer ... (see the module doc in src/main.rs)"
+            "usage: dlake profile|check|build, or distrilake dag|costs|trace|manager|worker|peer \
+             (see the module doc in src/main.rs)"
         ),
     }
+}
+
+// ---- dlake: the user-facing API of theory/design.md --------------------------------------
+
+/// First argument after the subcommand, if it is not an option (`dlake profile PROJECT`).
+fn positional(args: &[String], i: usize) -> Option<String> {
+    args.get(i).cloned().filter(|a| !a.starts_with('-'))
+}
+
+struct Inputs {
+    ws: workspace::Workspace,
+    dl: dlake::Dlake,
+    dag: dag::Dag,
+    costs: BTreeMap<String, u64>,
+    hello: Hello,
+}
+
+/// Everything `check` and `build` need: the project, its `.dlake`, and the hello that pins what
+/// this node is about to build.
+fn inputs(cfg: &config::Config) -> Result<Inputs> {
+    let lean = cfg.lean.clone().unwrap_or_else(default_lean);
+    let ws = workspace::Workspace::open(&cfg.project, &lean, cfg.measure)?;
+    let dl = dlake::Dlake::load(&cfg.dlake, &ws.root)?;
+    let now = dlake::fingerprint(&ws.root, &ws.libs)?;
+    if now != dl.fingerprint {
+        let dag_mismatch = dl
+            .dag()
+            .ok()
+            .map(|d| dlake::dag_mismatch(&d, &ws.root, &ws.libs));
+        let detail = match dag_mismatch {
+            Some(Ok(m)) if !m.is_empty() => format!("; DAG differs: {}", m.join(", ")),
+            _ => String::new(),
+        };
+        bail!(
+            "{} was made from a different project (fingerprint {} there, {} now){detail}: \
+             re-run `dlake profile`",
+            cfg.dlake.display(),
+            dl.fingerprint,
+            now
+        );
+    }
+    let dag = dl.dag()?;
+    let hello = Hello {
+        dag: dag.fingerprint(),
+        costs: Some(dag::fingerprint(
+            serde_json::to_string(&dl.costs)?.as_bytes(),
+        )),
+        project: Some(now),
+        token: cfg.secret.clone(),
+    };
+    let costs = dl.costs.clone();
+    Ok(Inputs {
+        ws,
+        dl,
+        dag,
+        costs,
+        hello,
+    })
+}
+
+fn profile(args: &[String]) -> Result<()> {
+    let root = positional(args, 2)
+        .or_else(|| arg(args, "--root"))
+        .context("usage: dlake profile PROJECT [--out FILE] [--no-cost] [--jobs J] [--events E]")?;
+    let root = PathBuf::from(root);
+    let out = arg(args, "--out").map(PathBuf::from).unwrap_or_else(|| {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        root.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{name}.dlake"))
+    });
+    dlake::profile(dlake::Profile {
+        root,
+        lean: arg(args, "--lean")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_lean),
+        costs: !flag(args, "--no-cost"),
+        jobs: arg(args, "--jobs")
+            .map(|j| j.parse())
+            .transpose()?
+            .unwrap_or(1),
+        events: arg(args, "--events"),
+        out,
+    })
+}
+
+/// `dlake check`: this node's inputs are self-consistent, and every node it must talk to agrees
+/// on the project, the DAG and w(v). It binds and connects exactly as `build` will.
+fn check(args: &[String]) -> Result<()> {
+    let path = positional(args, 2).context("usage: dlake check CONFIG.toml")?;
+    let cfg = config::Config::load(Path::new(&path))?;
+    let i = inputs(&cfg)?;
+    let wait = std::time::Duration::from_secs(120);
+    match cfg.protocol {
+        1..=3 if cfg.is_manager() => {
+            let w = cfg.worker_count();
+            let listener = TcpListener::bind(cfg.listen_addr())
+                .with_context(|| format!("check: bind {}", cfg.listen_addr()))?;
+            let mut seen = BTreeSet::new();
+            while seen.len() < w {
+                let (node, _r, _w) = common::accept_deadline(
+                    &listener,
+                    1,
+                    &i.hello,
+                    &mut |node| {
+                        ensure!(
+                            (2..=w + 1).contains(&node),
+                            "node {node} outside 2..={}",
+                            w + 1
+                        );
+                        ensure!(seen.insert(node), "node {node} connected twice");
+                        Ok(())
+                    },
+                    wait,
+                )?;
+                eprintln!("check: node {node} agrees on the project, the DAG and w(v)");
+            }
+        }
+        1..=3 => {
+            let manager = cfg.manager.clone().unwrap();
+            let (node, _r, _w) = common::dial(&manager, cfg.id, &i.hello)
+                .with_context(|| format!("check: connecting to the manager at {manager}"))?;
+            ensure!(
+                node == 1,
+                "{manager} answered as node {node}, expected the manager (1)"
+            );
+        }
+        _ => {
+            let addrs = &cfg.peers;
+            let me = cfg.id;
+            let listener = TcpListener::bind(&addrs[me - 1])
+                .with_context(|| format!("check: bind {}", addrs[me - 1]))?;
+            for j in 1..me {
+                let (got, _r, _w) = common::dial(&addrs[j - 1], me, &i.hello)?;
+                ensure!(
+                    got == j,
+                    "{} answered as node {got}, expected {j}",
+                    addrs[j - 1]
+                );
+            }
+            let mut seen = BTreeSet::new();
+            while seen.len() < addrs.len() - me {
+                let (node, _r, _w) = common::accept_deadline(
+                    &listener,
+                    me,
+                    &i.hello,
+                    &mut |node| {
+                        ensure!(
+                            (me + 1..=addrs.len()).contains(&node),
+                            "node {node} outside {}..={}",
+                            me + 1,
+                            addrs.len()
+                        );
+                        ensure!(seen.insert(node), "node {node} connected twice");
+                        Ok(())
+                    },
+                    wait,
+                )?;
+                eprintln!("check: peer {node} agrees on the project, the DAG and w(v)");
+            }
+        }
+    }
+    println!(
+        "check ok: protocol v{} node {}, {} modules",
+        cfg.protocol,
+        cfg.id,
+        i.dag.modules.len()
+    );
+    Ok(())
+}
+
+/// `dlake build`: run the protocol of the config, then merge the traces so every node ends with
+/// the whole run's trace in `save_trace`.
+fn build(args: &[String]) -> Result<()> {
+    let path = positional(args, 2).context("usage: dlake build CONFIG.toml")?;
+    let cfg = config::Config::load(Path::new(&path))?;
+    let i = inputs(&cfg)?;
+    if cfg.protocol >= 3 && !i.dl.has_costs {
+        eprintln!(
+            "warning: {} was profiled with --no-cost (w(v) = 1 everywhere): the weighted \
+             scheduling of protocol v{} has nothing to weigh",
+            cfg.dlake.display(),
+            cfg.protocol
+        );
+    }
+    // the node's own records; the merged trace replaces it at the end
+    let node_trace = cfg.trace.as_ref().map(|p| p.with_extension("node"));
+    let trace = node_trace
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let events = cfg
+        .trace
+        .as_ref()
+        .map(|p| p.with_extension("events").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "build.events".to_string());
+    let Inputs {
+        ws,
+        dl: _,
+        dag,
+        costs,
+        hello,
+    } = i;
+
+    if cfg.is_manager() {
+        let modules = dag.modules.iter().cloned().collect();
+        let listen = cfg.listen_addr();
+        let w = cfg.worker_count();
+        match cfg.protocol {
+            1 => paradigm1::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
+            2 => paradigm2::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
+            _ => paradigm3::manager(
+                listen,
+                w,
+                modules,
+                events,
+                Duration::from_secs_f64(cfg.t),
+                hello.clone(),
+                trace.clone(),
+            )?,
+        }
+    } else if cfg.protocol <= 3 {
+        let inputs = centralized::Inputs {
+            manager: cfg.manager.clone().unwrap(),
+            node: cfg.id,
+            events: Some(events),
+            dag,
+            ws,
+            hello: hello.clone(),
+            trace: trace.clone(),
+        };
+        match cfg.protocol {
+            1 => paradigm1::worker(inputs)?,
+            2 => paradigm2::worker(inputs, cfg.n)?,
+            _ => paradigm3::worker(inputs, cfg.n, costs)?,
+        }
+    } else {
+        paradigm4::run(
+            paradigm4::Config {
+                node: cfg.id,
+                peers: cfg.peers.clone(),
+                n: cfg.n,
+                costs,
+                events: Some(events),
+                hello: hello.clone(),
+                trace: trace.clone(),
+            },
+            dag,
+            ws,
+        )?;
+    }
+
+    if let (Some(out), Some(local)) = (&cfg.trace, &node_trace) {
+        let role = if cfg.protocol >= 4 {
+            merge_trace::Role::Peer {
+                addrs: cfg.peers.clone(),
+                id: cfg.id,
+            }
+        } else if cfg.is_manager() {
+            merge_trace::Role::Manager {
+                listen: cfg.listen_addr(),
+                workers: cfg.worker_count(),
+            }
+        } else {
+            merge_trace::Role::Worker {
+                manager: cfg.manager.clone().unwrap(),
+                id: cfg.id,
+            }
+        };
+        merge_trace::run(role, hello, local, Some(out))?;
+        let _ = std::fs::remove_file(local);
+    }
+    Ok(())
 }

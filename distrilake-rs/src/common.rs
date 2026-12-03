@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -78,6 +78,43 @@ pub fn accept(
     }
 }
 
+/// Like `accept`, but give up after `wait` instead of waiting forever. Used where a missing
+/// node must become an error (`dlake check`, the trace merge). `accept` itself is unchanged:
+/// the build loops legitimately wait for the nodes they were told about.
+pub fn accept_deadline(
+    listener: &TcpListener,
+    me: usize,
+    hello: &Hello,
+    admit: &mut dyn FnMut(usize) -> Result<()>,
+    wait: Duration,
+) -> Result<(usize, Reader, Writer)> {
+    let deadline = Instant::now() + wait;
+    listener.set_nonblocking(true)?;
+    let out = loop {
+        match listener.accept() {
+            Ok((s, addr)) => {
+                s.set_nonblocking(false)?;
+                match handshake(s, me, hello, admit) {
+                    Ok(c) => break Ok(c),
+                    Err(e) => eprintln!("node {me}: rejected a connection from {addr}: {e:#}"),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break Err(anyhow::anyhow!(
+                        "node {me}: no connection within {} s",
+                        wait.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => break Err(e.into()),
+        }
+    };
+    listener.set_nonblocking(false)?;
+    out
+}
+
 fn handshake(
     s: TcpStream,
     me: usize,
@@ -110,7 +147,7 @@ fn handshake(
     }
 }
 
-fn connect(addr: &str) -> Result<TcpStream> {
+pub fn connect(addr: &str) -> Result<TcpStream> {
     let mut last = None;
     for attempt in 0..60u32 {
         match TcpStream::connect(addr) {

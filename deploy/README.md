@@ -2,15 +2,14 @@
 
 Nine LXD VMs: k3s server on `store` (`distrilake/role=manager`, 10.209.224.63),
 agents on `n1`–`n8` (`distrilake/role=worker`). Project pods run in namespace `distrilake`.
-
-Setting up the environment and running a build are separate steps.
+Setting up the environment and running a build are separate steps (theory/design.md).
 
 ## Setup
 
 **Image** — `deploy/image/Dockerfile`, built by `deploy/scripts/build-image.sh [REF]`:
-Ubuntu 24.04, the Lean toolchain (`/opt/elan/...`, `$LEAN` points at it) and the
-`distrilake` binary. Nothing project-specific: no sources, DAG or costs. 3.17 GB, almost
-all of it the toolchain; a Rust change rebuilds and pushes 1.6 MB.
+Ubuntu 24.04, the Lean toolchain (`/opt/elan/...`, `$LEAN`) and the `dlake` binary
+(`distrilake`, also reachable as `dlake`). Nothing project-specific. 3.17 GB, almost all of
+it the toolchain; a Rust change rebuilds and pushes 1.6 MB.
 
 ```bash
 deploy/scripts/registry-setup.sh    # once: dev registry on store + mirror on every node
@@ -22,39 +21,40 @@ edited elsewhere is never touched.
 
 ## Run
 
-**1. Make the inputs beforehand**, on any machine with the project and the distrilake
-package (the host is fine; a stronger machine if `costs` measures a full build):
+**1. Make the inputs beforehand**, on any machine with the project (a strong one if
+`profile` measures a full build; `--no-cost` skips that):
 
 ```bash
-distrilake dag   --root PROJECT --out dag.json     # DAG from the import headers
-distrilake costs --root PROJECT [--out costs.json] # w(v); not written yet, DL-2 is adding it
+dlake profile PROJECT [--out PROJECT.dlake] [--no-cost] [--jobs J]
 ```
 
-**2. Stage a run onto every node** — `deploy/scripts/stage.sh RUN PROJECT DAG COSTS [NODES...]`:
+**2. Stage a run onto every node** — `deploy/scripts/stage.sh RUN PROJECT PROJECT.dlake [NODES...]`:
 
 ```
-/srv/distrilake/<RUN>/project/        sources; .lake/packages -> /srv/distrilake/packages
-/srv/distrilake/<RUN>/inputs/dag.json
-/srv/distrilake/<RUN>/inputs/costs.json
+/srv/distrilake/<RUN>/project/            sources; .lake/packages -> /srv/distrilake/packages
+/srv/distrilake/<RUN>/inputs/project.dlake
+/srv/distrilake/<RUN>/results/            what the run writes back
 ```
 
-It rejects inputs whose module sets differ and ships the same bytes to every node, so the
-hello's DAG/cost fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
-dependency packages are linked once per node (hard links from `/work/ns`, or
-`/xfer/packages.tar`), not copied per run.
+It checks the `.dlake` (one positive cost per module) and ships the same bytes to every
+node, so the hello fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
+dependency packages are linked once per node, not copied per run.
 
-**3. Start the pipeline** over the staged directory (one node's copy per pod, mounted from
-the node). Every node must get the same `--dag /srv/distrilake/<RUN>/inputs/dag.json` and
-`--costs /srv/distrilake/<RUN>/inputs/costs.json`; the token, if used, comes from a Secret
-as `$DISTRILAKE_TOKEN`.
+**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--measure] [--keep]`:
 
-Node indices follow `theory/formalization.md`: workers are 2..N+1, peers 1..N, so an
-Indexed Job maps `--node $((JOB_COMPLETION_INDEX + 2))` (worker) or `+ 1` (peer).
+Each pod copies the staged project into its scratch space, writes its `config.toml`
+(protocol, id, addresses, `lean_project`, `lean_dag`, `save_trace`) and runs
+`dlake build config.toml`. The merged trace of the whole run ends up on every node, and
+`run.sh` collects it into `results/k8s/<RUN>/`. Protocols v1–v3; v4 needs a peer manifest
+that does not exist yet.
+
+Node indices: v1–v3 workers are 2..N+1, so an Indexed Job maps
+`id = $((JOB_COMPLETION_INDEX + 2))`.
 
 ## Measurements
 
 Workers use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
 requests equal to limits gets exclusive cores 1–7. `kernel.perf_event_paranoid=-1` is
-persisted on all VMs, but the image does not ship `perf` — measured runs (`--measure`)
-need a node-level `perf` or a separate measuring image. Bandwidth is not capped (`B` in
-the theory is unenforced).
+persisted on all VMs, but the image does not ship `perf` — `measure = true` runs need a
+node-level `perf` or a separate measuring image. Bandwidth is not capped (`B` in
+protocol.md is unenforced).

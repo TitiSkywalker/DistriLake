@@ -2,3 +2,4 @@ work/
 target/
 results/
 .vscode/
+__pycache__/

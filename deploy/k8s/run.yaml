@@ -1,0 +1,126 @@
+# One DistriLake build (protocols v1-v3): a manager pod, a Service naming it, N worker pods.
+# Rendered and applied by deploy/scripts/run.sh; the ${...} are filled in there.
+#
+# Before this runs, stage.sh has put on every node:
+#   /srv/distrilake/${RUN}/project        the project, ready to build (sources + linked packages)
+#   /srv/distrilake/${RUN}/inputs/project.dlake
+# Each pod copies the project into its own scratch dir, writes its config.toml (theory/design.md)
+# and runs `dlake build`. The merged trace of the whole run ends up in /results on every node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dl-${RUN}
+  namespace: distrilake
+  labels: {run: "${RUN}"}
+spec:
+  selector: {run: "${RUN}", role: manager}
+  ports:
+    - {port: 8765, targetPort: 8765}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dl-${RUN}-manager
+  namespace: distrilake
+  labels: {run: "${RUN}"}
+spec:
+  backoffLimit: 0                 # a failed build is reported, not retried (fail-fast)
+  template:
+    metadata:
+      labels: {run: "${RUN}", role: manager}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {distrilake/role: manager}
+      containers:
+        - name: manager
+          image: ${IMAGE}
+          command: [bash, -c]
+          args:
+            - |
+              set -e
+              cp -a /srv/distrilake/${RUN}/project /scratch/project
+              cat > /scratch/config.toml <<EOF
+              protocol = "v${PROTOCOL}"
+              id = 1
+              workers = ${WORKERS}
+              listen = "0.0.0.0:8765"
+              lean_project = "/scratch/project"
+              lean_dag = "/srv/distrilake/${RUN}/inputs/project.dlake"
+              save_trace = "/results/manager.dtrace"
+              ${MANAGER_KEYS}
+              EOF
+              exec dlake build /scratch/config.toml
+          ports:
+            - {containerPort: 8765}
+          volumeMounts:
+            - {name: staged, mountPath: /srv/distrilake, readOnly: true}
+            - {name: results, mountPath: /results}
+            - {name: scratch, mountPath: /scratch}
+      volumes:
+        - name: staged
+          hostPath: {path: /srv/distrilake, type: Directory}
+        - name: results
+          hostPath: {path: /srv/distrilake/${RUN}/results, type: DirectoryOrCreate}
+        - name: scratch
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dl-${RUN}-workers
+  namespace: distrilake
+  labels: {run: "${RUN}"}
+spec:
+  completionMode: Indexed         # each pod gets JOB_COMPLETION_INDEX = 0..N-1
+  completions: ${WORKERS}
+  parallelism: ${WORKERS}
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: {run: "${RUN}", role: worker}
+    spec:
+      restartPolicy: Never
+      nodeSelector: {distrilake/role: worker}
+      affinity:                   # one worker per node
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {run: "${RUN}", role: worker}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: wait-for-manager  # don't start the worker until the manager listens
+          image: ${IMAGE}
+          command: [bash, -c, "until (exec 3<>/dev/tcp/dl-${RUN}/8765) 2>/dev/null; do sleep 1; done"]
+      containers:
+        - name: worker
+          image: ${IMAGE}
+          command: [bash, -c]
+          args:
+            - |
+              set -e
+              cp -a /srv/distrilake/${RUN}/project /scratch/project
+              I=$((JOB_COMPLETION_INDEX + 2))   # v1-v3 workers are 2..N+1
+              cat > /scratch/config.toml <<EOF
+              protocol = "v${PROTOCOL}"
+              id = $I
+              manager_addr = "dl-${RUN}:8765"
+              lean_project = "/scratch/project"
+              lean_dag = "/srv/distrilake/${RUN}/inputs/project.dlake"
+              save_trace = "/results/worker-$I.dtrace"
+              ${WORKER_KEYS}
+              EOF
+              exec dlake build /scratch/config.toml
+          resources:              # whole cores, requests = limits: exclusive cores
+            requests: {cpu: "${CPU}", memory: ${MEMORY}}
+            limits: {cpu: "${CPU}", memory: ${MEMORY}}
+          volumeMounts:
+            - {name: staged, mountPath: /srv/distrilake, readOnly: true}
+            - {name: results, mountPath: /results}
+            - {name: scratch, mountPath: /scratch}
+      volumes:
+        - name: staged
+          hostPath: {path: /srv/distrilake, type: Directory}
+        - name: results
+          hostPath: {path: /srv/distrilake/${RUN}/results, type: DirectoryOrCreate}
+        - name: scratch
+          emptyDir: {}

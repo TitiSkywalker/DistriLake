@@ -64,14 +64,16 @@ pub fn check_perf() -> Result<()> {
 
 pub struct Config {
     pub jobs: usize,
-    pub out: String,
+    /// write COSTS.json here; None leaves the map to the caller (`dlake profile` puts it in the
+    /// `.dlake` file instead)
+    pub out: Option<String>,
     pub events: Option<String>,
 }
 
 /// Measure every module of `dag` and write COSTS.json to `cfg.out`. A module starts as soon as
 /// its imports are built, `cfg.jobs` compiles at a time (each `lean` may use several threads;
 /// instruction counts do not depend on how many compiles share the host).
-pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<()> {
+pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64>> {
     ensure!(cfg.jobs >= 1, "--jobs must be at least 1");
     check_perf()?;
     let ws = Arc::new(ws);
@@ -146,15 +148,19 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<()> {
         costs.len(),
         total
     );
-    let json = serde_json::to_string_pretty(&costs)?;
-    std::fs::write(Path::new(&cfg.out), json + "\n")
-        .with_context(|| format!("writing {}", cfg.out))?;
+    if let Some(out) = &cfg.out {
+        let json = serde_json::to_string_pretty(&costs)?;
+        std::fs::write(Path::new(out), json + "\n").with_context(|| format!("writing {out}"))?;
+    }
     eprintln!(
-        "costs: {} modules, {:.1} G instructions in {:.0} s -> {}",
+        "costs: {} modules, {:.1} G instructions in {:.0} s{}",
         total,
         costs.values().sum::<u64>() as f64 / 1e9,
         t0.elapsed().as_secs_f64(),
         cfg.out
+            .as_ref()
+            .map(|o| format!(" -> {o}"))
+            .unwrap_or_default()
     );
-    Ok(())
+    Ok(costs)
 }
