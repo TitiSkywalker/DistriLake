@@ -16,6 +16,8 @@ pub struct Workspace {
     pub root: PathBuf,
     pub lean: PathBuf,
     pub build: PathBuf,
+    /// run each compile under `perf stat` and record its instructions (`--measure`)
+    measure: bool,
     lean_path: String,
     /// `-D` options per library (lakefile.toml `leanOptions`)
     options: BTreeMap<String, Vec<String>>,
@@ -25,15 +27,16 @@ pub struct Workspace {
 pub struct Compiled {
     pub rc: i32,
     pub log: Vec<u8>,
-    /// end-to-end instructions of the `lean` process, all threads: w(v) = instr_u + instr_k
-    pub instr_u: u64,
-    pub instr_k: u64,
+    /// end-to-end instructions of the `lean` process, all threads: w(v) = instr_u + instr_k.
+    /// None unless the workspace measures (scheduling takes w(v) from COSTS.json, not from here).
+    pub instr_u: Option<u64>,
+    pub instr_k: Option<u64>,
     pub seconds: f64,
     pub files: Vec<PathBuf>,
 }
 
 impl Workspace {
-    pub fn open(root: &Path, lean: &Path) -> Result<Workspace> {
+    pub fn open(root: &Path, lean: &Path, measure: bool) -> Result<Workspace> {
         let root = root.canonicalize().with_context(|| format!("workspace {}", root.display()))?;
         let build = root.join(".lake/build");
         let mut paths = Vec::new();
@@ -49,7 +52,7 @@ impl Workspace {
         }
         paths.push(build.join("lib/lean").to_string_lossy().into_owned());
         let (libs, options) = lakefile_libs(&root)?;
-        Ok(Workspace { lean: lean.to_path_buf(), lean_path: paths.join(":"), build, options, libs, root })
+        Ok(Workspace { lean: lean.to_path_buf(), lean_path: paths.join(":"), build, measure, options, libs, root })
     }
 
     fn lib_of(&self, module: &str) -> Option<&String> {
@@ -64,7 +67,7 @@ impl Workspace {
         self.root.join(format!("{}.lean", Self::rel(module)))
     }
 
-    /// Compile one module with `lean`, under `perf stat` to count its instructions.
+    /// Compile one module with `lean`; when measuring, under `perf stat` to count its instructions.
     pub fn compile(&self, module: &str) -> Result<Compiled> {
         let rel = Self::rel(module);
         let olean = self.build.join(format!("lib/lean/{rel}.olean"));
@@ -74,9 +77,14 @@ impl Workspace {
             std::fs::create_dir_all(f.parent().unwrap())?;
         }
         let perf = std::env::temp_dir().join(format!("dl-{}-{}.perf", std::process::id(), rel.replace('/', "_")));
-        let mut cmd = Command::new("perf");
-        cmd.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"]).arg(&perf).arg("--");
-        cmd.arg(&self.lean);
+        let mut cmd = if self.measure {
+            let mut c = Command::new("perf");
+            c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"]).arg(&perf).arg("--");
+            c.arg(&self.lean);
+            c
+        } else {
+            Command::new(&self.lean)
+        };
         if let Some(lib) = self.lib_of(module) {
             for o in &self.options[lib] {
                 cmd.arg("-D").arg(o);
@@ -85,21 +93,27 @@ impl Workspace {
         cmd.arg(self.source(module)).arg("-o").arg(&olean).arg("-i").arg(&ilean).arg("-c").arg(&c);
         cmd.env("LEAN_PATH", &self.lean_path).current_dir(&self.root);
         let t = std::time::Instant::now();
-        let out = cmd.output().context("running perf stat -- lean")?;
+        let out = if self.measure {
+            cmd.output().context("running perf stat -- lean (is perf installed?)")?
+        } else {
+            cmd.output().with_context(|| format!("running {}", self.lean.display()))?
+        };
         let seconds = t.elapsed().as_secs_f64();
-        let (mut instr_u, mut instr_k) = (0, 0);
-        for l in std::fs::read_to_string(&perf).unwrap_or_default().lines() {
-            let f: Vec<&str> = l.split(',').collect();
-            if f.len() > 2 {
-                let v = f[0].trim().parse::<u64>().unwrap_or(0);
-                match f[2].trim() {
-                    "instructions:u" => instr_u = v,
-                    "instructions:k" => instr_k = v,
-                    _ => {}
-                }
+        let (instr_u, instr_k) = if self.measure {
+            let text = std::fs::read_to_string(&perf).unwrap_or_default();
+            let _ = std::fs::remove_file(&perf);
+            let (u, k) = parse_perf(&text);
+            // a missing counter must not be logged as 0 instructions
+            match (u, k) {
+                (Some(u), Some(k)) => (Some(u), Some(k)),
+                _ => bail!(
+                    "--measure: perf stat gave no instruction counts for {module} \
+                     (hardware counters unavailable? check kernel.perf_event_paranoid):\n{text}"
+                ),
             }
-        }
-        let _ = std::fs::remove_file(&perf);
+        } else {
+            (None, None)
+        };
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
@@ -109,6 +123,24 @@ impl Workspace {
             .collect();
         Ok(Compiled { rc, log, instr_u, instr_k, seconds, files })
     }
+}
+
+/// instructions:u and instructions:k from `perf stat -x,` output; None for a counter that is
+/// absent or "<not supported>" / "<not counted>".
+fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
+    let (mut u, mut k) = (None, None);
+    for l in text.lines() {
+        let f: Vec<&str> = l.split(',').collect();
+        if f.len() > 2 {
+            let v = f[0].trim().parse::<u64>().ok();
+            match f[2].trim() {
+                "instructions:u" => u = v,
+                "instructions:k" => k = v,
+                _ => {}
+            }
+        }
+    }
+    (u, k)
 }
 
 /// Library names and their `leanOptions` (as `name=value` for `-D`) from lakefile.toml.
@@ -139,4 +171,18 @@ fn lakefile_libs(root: &Path) -> Result<(Vec<String>, BTreeMap<String, Vec<Strin
         libs.push(name);
     }
     Ok((libs, opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_perf;
+
+    #[test]
+    fn perf_counts() {
+        let ok = "# started on ...\n\n161871,,instructions:u,411350,100.00,,\n613888,,instructions:k,411350,100.00,,\n";
+        assert_eq!(parse_perf(ok), (Some(161871), Some(613888)));
+        let unsupported = "<not supported>,,instructions:u,0,100.00,,\n<not supported>,,instructions:k,0,100.00,,\n";
+        assert_eq!(parse_perf(unsupported), (None, None));
+        assert_eq!(parse_perf(""), (None, None));
+    }
 }

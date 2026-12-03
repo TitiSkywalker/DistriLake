@@ -25,7 +25,9 @@ distrilake peer --root DIR --node I --peers ADDR1,...,ADDRN --costs COSTS.json [
 * A module is ready on a worker once it holds `b(u)` for every import `u`; ready modules wait
   in a FIFO. A worker builds a granted module at once (`lean`) and returns or broadcasts `b(v)`.
 * `COSTS.json` maps every module to `w(v)` (instructions), e.g. from an earlier build.
-* Every build records its end-to-end instructions (`perf stat`, user + kernel, all threads).
+* With `--measure` (worker, peer), every build records its end-to-end instructions (`perf stat`,
+  user + kernel, all threads); missing counters are an error. Off by default: the events then
+  log `instr_u`/`instr_k` as null and `perf` is not needed (e.g. in containers).
 
 **Choices the doc leaves open** (marked in the code):
 * paradigm 3: ties go to the smaller node index (as in paradigm 4); the manager decides before

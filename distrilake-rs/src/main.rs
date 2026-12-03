@@ -3,7 +3,7 @@
 //! Paradigms 1–3 (one manager + N workers):
 //!   distrilake manager --paradigm P --root DIR --workers N [--listen ADDR] [--t SECONDS] [--events E.jsonl]
 //!   distrilake worker  --paradigm P --root DIR --node I --manager ADDR [--n JOBS] [--costs COSTS.json]
-//!                      [--lean PATH] [--events E.jsonl]
+//!                      [--lean PATH] [--events E.jsonl] [--measure]
 //!     P = 1: single FCFS (n = 1)
 //!     P = 2: multiple FCFS (--n, default 8)
 //!     P = 3: weighted scheduling (--n, manager --t, worker --costs)
@@ -11,10 +11,13 @@
 //!
 //! Paradigm 4 (N workers, no manager):
 //!   distrilake peer --root DIR --node I --peers ADDR1,ADDR2,... --costs COSTS.json [--n JOBS]
-//!                   [--lean PATH] [--events E.jsonl]
+//!                   [--lean PATH] [--events E.jsonl] [--measure]
 //!   I is 1..N; --peers lists every worker's address in index order (own entry = listen address).
 //!
 //! COSTS.json maps module name -> w(v) (instructions), e.g. from an earlier build.
+//! --measure (worker, peer): run each compile under `perf stat` and log its instructions
+//! (instr_u, instr_k) in the events; off by default, then they are null and `perf` is not needed.
+//! With --measure, a compile whose counters are unavailable is an error, never a silent 0.
 //! Every node needs the project sources at --root with its dependencies prebuilt under
 //! .lake/packages; the DAG is read from the sources' import headers.
 
@@ -38,6 +41,10 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
 }
 
 fn need(args: &[String], name: &str) -> Result<String> {
@@ -74,7 +81,7 @@ fn main() -> Result<()> {
     let lean = arg(&args, "--lean")
         .map(PathBuf::from)
         .unwrap_or_else(default_lean);
-    let ws = workspace::Workspace::open(&root, &lean)?;
+    let ws = workspace::Workspace::open(&root, &lean, flag(&args, "--measure"))?;
     let dag = dag::Dag::from_sources(Path::new(&ws.root), &ws.libs)?;
     let paradigm = |args: &[String]| -> Result<u32> {
         let p: u32 = need(args, "--paradigm")?.parse()?;

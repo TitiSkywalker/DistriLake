@@ -6,7 +6,7 @@
 //!                                                            (at most one request outstanding)
 //!   manager -> worker   {"op":"build","m":v}                 FCFS: this worker was first
 //!   manager -> worker   {"op":"refuse","m":v}                v is already assigned to another worker
-//!   worker  -> manager  {"op":"done","m":v,"rc","instr"} + b(v)
+//!   worker  -> manager  {"op":"done","m":v,"rc","instr_u","instr_k","seconds"} + b(v)   (instr_* null unless --measure)
 //!   manager -> worker   {"op":"bundle","m":v} + b(v)         pushed to every other worker
 //!   manager -> worker   {"op":"finish"}                      every module is built
 //!
