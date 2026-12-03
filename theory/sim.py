@@ -270,9 +270,12 @@ class Sim:
         if self.protocol <= 2:
             self.queue_assign(v, m, t)
             return
-        w = self.windows.setdefault(m, {"t0": t, "cands": []})
+        w = self.windows.get(m)
+        if w is None:
+            w = self.windows[m] = {"t0": t, "cands": []}
+            self.push(t + self.t_window, "window", m)   # the manager's timeout
         w["cands"].append((self.load_of(v), v))
-        if len(w["cands"]) == self.workers or t >= w["t0"] + self.t_window:
+        if len(w["cands"]) == self.workers:
             self.close_window(m, t)
 
     def queue_assign(self, v, m, t):
@@ -352,6 +355,8 @@ class Sim:
                 self.deliver(a, b, t)
             elif kind == "round":
                 self.decide_round(a, t)
+            elif kind == "window":
+                self.close_window(a, t)
             if self.done(t):
                 self.makespan = t
                 for v in self.ids:                 # stop requesting once the run is over
