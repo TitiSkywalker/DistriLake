@@ -19,4 +19,10 @@ COPY distrilake /usr/local/bin/distrilake
 # Project sources (35 MB, from work/xfer/src.tar): a pod copies these into its writable
 # workspace at start; the build outputs and the DAG do not belong in the image.
 COPY project /project
+# The DAG is generated from the import headers here, so every pod of one image carries the
+# same /project/dag.json and the hello's DAG fingerprints always agree.
+RUN /usr/local/bin/distrilake dag --root /project --out /project/dag.json
+# w(v) is NOT baked in: there is no canonical COSTS.json yet (a `distrilake costs` run will
+# produce it). Mount it at /inputs/costs.json, e.g. from a ConfigMap; every node of a run
+# must get the same file.
 ENTRYPOINT ["/usr/local/bin/distrilake"]

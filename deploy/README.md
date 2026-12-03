@@ -7,13 +7,25 @@ namespace `distrilake`.
 ## Image
 
 `deploy/image/Dockerfile` builds a small image (182 MB): Ubuntu 24.04, `perf`
-(linux-tools 6.8.0-151), the `distrilake` binary and the project sources at `/project`.
+(linux-tools 6.8.0-151), the `distrilake` binary, the project sources at `/project`
+and their DAG at `/project/dag.json`.
 The big read-only inputs stay on the node and are mounted:
 
 | Node path | In the pod | Mode |
 |---|---|---|
 | `/opt/elan` | `/opt/elan` | ro — the Lean toolchain (`.../bin/lean`) |
 | `/work/ns/.lake/packages` | `/opt/dl/packages` | ro — prebuilt dependency oleans (13 GB) |
+
+Inputs every node of a run must share (the hello rejects a mismatch):
+
+| Input | Where | Source |
+|---|---|---|
+| DAG | `/project/dag.json` | generated at image build (`distrilake dag`), 2,659 modules |
+| w(v) | `/inputs/costs.json` | mounted per run, e.g. a ConfigMap; no canonical file yet (a `distrilake costs` run will make it) |
+| token | `$DISTRILAKE_TOKEN` | optional, from a Secret |
+
+Node indices: workers are 2..N+1, peers 1..N, so an Indexed Job maps
+`--node $((JOB_COMPLETION_INDEX + 2))` (worker) or `+ 1` (peer).
 
 A pod copies `/project` into its writable workspace and symlinks
 `.lake/packages -> /opt/dl/packages` before starting a build. Build outputs land in
