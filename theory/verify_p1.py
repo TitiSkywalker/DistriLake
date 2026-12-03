@@ -44,8 +44,12 @@ def main():
         start = next(e for e in ev if e["ev"] == "start")
         done = {e["m"]: e for e in ev if e["ev"] == "done"}
         N = start["workers"] + 1
-        slots = None if cfg.get("slots", "none") == "none" else int(cfg["slots"])
-        taken = cfg.get("reply_taken", "0") == "1"
+        # config written by run_p1.sh: plan=1 (one request + refusal) or the older variants
+        if cfg.get("plan") == "1":
+            slots, taken = 1, True
+        else:
+            slots = None if cfg.get("slots", "none") == "none" else int(cfg["slots"])
+            taken = cfg.get("reply_taken", "0") == "1"
         T = max(e["t"] for e in done.values())
         c = sorted(collections.Counter(e["node"] for e in done.values()).values(), reverse=True)
         spec = {m: {"deps": [x for x in BASE.get(m, {"deps": []})["deps"] if x in done],
@@ -59,7 +63,8 @@ def main():
                                  slots=slots, release="reply" if taken else "push")
         cr = sorted(collections.Counter(b for b, _, _ in sim.values()).values(), reverse=True)
         slow = sorted(done[m]["seconds"] / prof[m] for m in done if m in prof)
-        key = ("paradigm1" if slots is None else ("remedy3" if taken else "slots8_push")) + f"_N{N}"
+        key = ("paradigm1" if slots is None else "plan1" if slots == 1 else
+               ("remedy3" if taken else "slots8_push")) + f"_N{N}"
         idle = PRED.get(key, {}).get("T_idle_s", float("nan"))
         print(f"{d.name:14s} {N:2d} {str(slots):>5s} {str(taken):>5s} {str(c[:4]):24s} {T:7.0f} "
               f"{Tr:8.0f} {T/Tr-1:+6.1%} {slow[len(slow)//2]:8.2f} {idle:11.0f}")

@@ -1,17 +1,13 @@
 //! Nodes 2..N, the workers (theory/formalization.md, paradigm 1).
 //!
-//! A worker holds the DAG and tracks which bundles it has locally. As soon as it has the
-//! bundles of all of v's imports, it requests v from the manager. When the manager grants v,
-//! the worker builds it at once (no local limit on concurrent builds) and sends b(v) back.
+//! A worker holds the DAG and tracks which bundles it has locally. A module v is ready once
+//! the worker holds the bundles of all of v's imports; ready modules wait in a local FIFO.
+//! The worker has at most ONE request outstanding: it sends the next ready module only when
+//! the previous request is resolved, either refused by the manager (another worker has it)
+//! or granted and built. A granted module is built at once; b(v) goes back to the manager.
 //! Bundles of modules built elsewhere arrive pushed by the manager.
-//!
-//! Optional (not in paradigm 1, see theory/paradigm1_analysis.md, remedy 3): `slots = s`
-//! keeps at most s modules outstanding (requested and not yet present locally); further
-//! ready modules wait in a local FIFO. A request that lost the FCFS race frees its slot when
-//! the module's bundle arrives by push. Without `slots` the worker requests every ready
-//! module at once, exactly as the doc says.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, LineWriter, Write};
 use std::net::TcpStream;
@@ -28,7 +24,7 @@ use crate::workspace::Workspace;
 
 enum Msg {
     Build(String),
-    Taken(String),
+    Refuse(String),
     Bundle(String, Vec<u8>),
     Built(String, crate::workspace::Compiled),
     Finish(bool),
@@ -39,8 +35,6 @@ pub struct Config {
     pub manager: String,
     pub node: usize,
     pub events: Option<String>,
-    /// None = paradigm 1 as written (no limit)
-    pub slots: Option<usize>,
 }
 
 pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
@@ -67,42 +61,16 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     // local state: bundles present, and for each module how many imports are still missing
     let mut have: BTreeSet<String> = BTreeSet::new();
     let mut missing: BTreeMap<&str, usize> = dag.deps.iter().map(|(m, d)| (m.as_str(), d.len())).collect();
-    let mut requested: BTreeSet<String> = BTreeSet::new();
-    // modules requested and not yet present here (only bounded when slots is set)
-    let mut outstanding: BTreeSet<String> = BTreeSet::new();
-    let mut queue: std::collections::VecDeque<String> = Default::default();
-    let slots = cfg.slots;
+    let mut queue: VecDeque<String> = VecDeque::new();
+    // the one outstanding request: Some(v) from sending it until it is refused or v is built
+    let mut pending: Option<String> = None;
 
-    // a module became ready locally: request it now, or queue it until a slot frees
-    let ready = |m: &str, w: &mut BufWriter<_>, requested: &mut BTreeSet<String>,
-                     outstanding: &mut BTreeSet<String>, queue: &mut std::collections::VecDeque<String>,
-                     have: &BTreeSet<String>, log: &mut dyn FnMut(Value)| -> Result<()> {
-        if m.is_empty() {
-            // pump only
-        } else if slots.is_some() {
+    for (m, n) in &missing {
+        if *n == 0 {
             queue.push_back(m.to_string());
-        } else if requested.insert(m.to_string()) {
-            send(w, &json!({"op": "request", "m": m}), None)?;
-            log(json!({"ev": "request", "m": m}));
-            return Ok(());
         }
-        if let Some(s) = slots {
-            while outstanding.len() < s {
-                let Some(q) = queue.pop_front() else { break };
-                if have.contains(&q) || !requested.insert(q.clone()) {
-                    continue; // already built elsewhere and pushed here
-                }
-                outstanding.insert(q.clone());
-                send(w, &json!({"op": "request", "m": q}), None)?;
-                log(json!({"ev": "request", "m": q}));
-            }
-        }
-        Ok(())
-    };
-    let roots: Vec<String> = missing.iter().filter(|(_, n)| **n == 0).map(|(m, _)| m.to_string()).collect();
-    for m in &roots {
-        ready(m, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
     }
+    next(&mut pending, &mut queue, &have, &mut w, &mut log)?;
 
     loop {
         match rx.recv().context("lost the manager")? {
@@ -126,27 +94,25 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                                     "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
                 send(&mut w, &header, Some(&b))?;
                 if c.rc == 0 {
-                    let new = arrived(&m, &dag, &mut have, &mut missing);
-                    outstanding.remove(&m);
-                    for k in new.iter().map(String::as_str).chain([""]) {
-                        ready(k, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
-                    }
+                    queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                    pending = None; // the granted request is resolved
+                    next(&mut pending, &mut queue, &have, &mut w, &mut log)?;
                 }
             }
             Msg::Bundle(m, b) => {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "bytes": b.len()}));
-                let new = arrived(&m, &dag, &mut have, &mut missing);
-                outstanding.remove(&m); // if we had requested m, we lost the race: free the slot
-                for k in new.iter().map(String::as_str).chain([""]) {
-                    ready(k, &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
-                }
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                next(&mut pending, &mut queue, &have, &mut w, &mut log)?;
             }
-            Msg::Taken(m) => {
-                // remedy 3: another worker builds m; free the slot now (its bundle comes by push)
-                log(json!({"ev": "taken", "m": m}));
-                outstanding.remove(&m);
-                ready("", &mut w, &mut requested, &mut outstanding, &mut queue, &have, &mut log)?;
+            Msg::Refuse(m) => {
+                // another worker builds m (its bundle will come by push): ask for the next one
+                log(json!({"ev": "refused", "m": m}));
+                if pending.as_deref() != Some(m.as_str()) {
+                    bail!("refusal for {m}, but the outstanding request is {pending:?}");
+                }
+                pending = None;
+                next(&mut pending, &mut queue, &have, &mut w, &mut log)?;
             }
             Msg::Finish(ok) => {
                 log(json!({"ev": "finish", "ok": ok, "have": have.len()}));
@@ -161,6 +127,29 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             Msg::Lost(e) => bail!("{e}"),
         }
     }
+}
+
+/// If no request is outstanding, request the oldest ready module not already present here.
+fn next(
+    pending: &mut Option<String>,
+    queue: &mut VecDeque<String>,
+    have: &BTreeSet<String>,
+    w: &mut BufWriter<TcpStream>,
+    log: &mut dyn FnMut(Value),
+) -> Result<()> {
+    if pending.is_some() {
+        return Ok(());
+    }
+    while let Some(m) = queue.pop_front() {
+        if have.contains(&m) {
+            continue; // built elsewhere and already pushed here
+        }
+        send(w, &json!({"op": "request", "m": m}), None)?;
+        log(json!({"ev": "request", "m": m}));
+        *pending = Some(m);
+        break;
+    }
+    Ok(())
 }
 
 /// b(m) is now present locally: return the modules whose imports are now all present.
@@ -186,7 +175,7 @@ fn reader(mut r: BufReader<TcpStream>, tx: mpsc::Sender<Msg>) {
             let m = h["m"].as_str().unwrap_or_default().to_string();
             match h["op"].as_str() {
                 Some("build") => tx.send(Msg::Build(m))?,
-                Some("taken") => tx.send(Msg::Taken(m))?,
+                Some("refuse") => tx.send(Msg::Refuse(m))?,
                 Some("bundle") => tx.send(Msg::Bundle(m, read_frame(&mut r)?))?,
                 Some("finish") => {
                     tx.send(Msg::Finish(h["ok"].as_bool().unwrap_or(false)))?;

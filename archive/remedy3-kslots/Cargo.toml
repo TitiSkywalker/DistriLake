@@ -1,0 +1,15 @@
+[package]
+name = "distrilake-kslots"
+version = "0.2.0"
+edition = "2021"
+description = "ARCHIVED experimental variant: k slots per worker + manager taken-reply (see README)"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

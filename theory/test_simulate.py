@@ -99,24 +99,30 @@ from paradigm1 import simulate_p1
 I = 1e9  # 1 G instr/s per core: instr in G = seconds on one core
 # P1-a. chain A->B on 2 nodes (1 worker): no network, sum of compile times + 2 latencies each
 g = dag({"A": ([], 1), "B": (["A"], 2)})
-T, _, _ = simulate_p1(g, 2, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False)
+T, _, _ = simulate_p1(g, 2, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False, slots=None)
 close(T, 3.0)
 # P1-b. no slot limit: 16 independent 1-core jobs on 1 worker with 8 cores all start at once
 #   and share the 8 cores -> each runs at 1/2 core -> all end at 2 s
 g = dag({f"M{x}": ([], 1) for x in range(16)})
-T, _, st = simulate_p1(g, 2, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False)
+T, _, st = simulate_p1(g, 2, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False, slots=None)
 close(T, 2.0); assert max(st["peak_concurrent"]) == 16
+# P1-b'. same with one request at a time (the doc now): 16 sequential 1 s jobs = 16 s
+T, _, st = simulate_p1(g, 2, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False)
+close(T, 16.0); assert max(st["peak_concurrent"]) == 1
+# P1-b''. two workers (N = 3), one request each: 8 s, and both build
+T, done, _ = simulate_p1(g, 3, cores=8, i=I, bandwidth=None, lat=0.0, use_par=False)
+close(T, 8.0); assert len({b for b, _, _ in done.values()}) == 2
 # P1-c. push cost: A (1 G, 1 GB) then B imports A; 3 workers (N=4) at 1 GB/s.  B is requested
 #   by A's builder at once (it holds b(A)) and by the others after the push, so FCFS gives B
 #   to A's builder: no transfer on the chain.  T = 1 + 1 = 2 s.
 g = dag({"A": ([], 1), "B": (["A"], 1)}, sizes={"A": 1e9, "B": 1})
-T, done, _ = simulate_p1(g, 4, cores=8, i=I, bandwidth=1e9, lat=0.0, use_par=False)
+T, done, _ = simulate_p1(g, 4, cores=8, i=I, bandwidth=1e9, lat=0.0, use_par=False, slots=None)
 close(T, 2.0); assert done["A"][0] == done["B"][0]
 # P1-d. remote import: X and Y are roots (1 G, 1 GB each), Z imports both.  2 workers (N=3).
 #   FCFS at t=0: X and Y both go to the worker whose request arrives first (a tie -> worker 0
 #   for both, both share 8 cores at 1 core each, end at 1 s).  Z is then requested by worker 0
 #   at once: T = 2 s and nothing waits on the network.
 g = dag({"X": ([], 1), "Y": ([], 1), "Z": (["X", "Y"], 1)}, sizes={"X": 1e9, "Y": 1e9, "Z": 1})
-T, done, _ = simulate_p1(g, 3, cores=8, i=I, bandwidth=1e9, lat=0.0, use_par=False)
+T, done, _ = simulate_p1(g, 3, cores=8, i=I, bandwidth=1e9, lat=0.0, use_par=False, slots=None)
 close(T, 2.0)
 print("paradigm1: closed-form checks pass")

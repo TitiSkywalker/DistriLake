@@ -3,12 +3,12 @@
 //!
 //!   worker  -> manager  {"op":"hello","node":n}              once, on connect
 //!   worker  -> manager  {"op":"request","m":v}               worker holds every bundle v imports
+//!                                                            (at most one request outstanding)
 //!   manager -> worker   {"op":"build","m":v}                 FCFS: this worker was first
+//!   manager -> worker   {"op":"refuse","m":v}                v is already assigned to another worker
 //!   worker  -> manager  {"op":"done","m":v,"rc","instr"} + b(v)
 //!   manager -> worker   {"op":"bundle","m":v} + b(v)         pushed to every other worker
 //!   manager -> worker   {"op":"finish"}                      every module is built
-//!   manager -> worker   {"op":"taken","m":v}                 only with --reply-taken (remedy 3,
-//!                                                            not paradigm 1): v went to another worker
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
 //! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every

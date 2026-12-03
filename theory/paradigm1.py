@@ -1,5 +1,8 @@
 """Exact simulator of paradigm 1 in formalization.md (centralized FCFS, push), as implemented
-in distrilake-rs.
+in distrilake-rs: by default one outstanding request per worker, refused requests answered
+at once (slots=1, release="reply").  slots=None reproduces the first version of the doc
+(no limit, losing requests ignored); slots=k with release="reply" is the archived variant
+(archive/remedy3-kslots).
 
 Nodes: N in total; node 1 is the manager (stores and pushes), nodes 2..N are W = N-1 workers.
 * A worker requests v as soon as it holds b(u) for every import u of v.  Requests reach the
@@ -28,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from simulate import Dag, Node, PSQueue  # noqa: E402
 
 
-def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=True, slots=None,
+def simulate_p1(dag, N, cores=8, i=4.0e9, bandwidth=1e9, lat=0.25e-3, use_par=True, slots=1,
                 release="reply"):
     """Return (makespan seconds, per-module (builder, start, end), stats).
     bandwidth in bytes/s per link (None = infinite); i = instructions/s per core.
@@ -178,8 +181,9 @@ def main():
     ap.add_argument("--sizes")
     ap.add_argument("--par", action="store_true", help="use per-module parallelism a(v)")
     ap.add_argument("--latency-ms", type=float, default=0.25)
-    ap.add_argument("--slots", type=int, default=0, help="0 = paradigm 1 as written; s = remedy 3")
-    ap.add_argument("--release", choices=("reply", "push"), default="push")
+    ap.add_argument("--slots", type=int, default=1,
+                    help="outstanding requests per worker: 1 = paradigm 1 (default); 0 = unlimited (first version)")
+    ap.add_argument("--release", choices=("reply", "push"), default="reply")
     a = ap.parse_args()
     sizes = None
     if a.sizes:

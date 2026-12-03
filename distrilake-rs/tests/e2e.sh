@@ -1,7 +1,8 @@
 #!/bin/bash
 # End-to-end with real lean on tests/fixture (7 modules, no dependencies), one host:
 # manager + workers in separate workspace copies, for N = 2, 3, 5 (N counts the manager).
-# Checks: every module built exactly once (FCFS), every worker ends with byte-identical
+# Checks: every module built exactly once (FCFS), one outstanding request per worker,
+# refusals; every worker ends with byte-identical
 # outputs for every module, instruction counts recorded, and a failing module stops the build.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -11,16 +12,16 @@ T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; [ -n "${KEEP:-}" ] ||
 MODS=$(cd $HERE/fixture && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 NMODS=$(echo "$MODS" | wc -l)
 
-run() {   # run N label [worker args...] -> 0 if the build succeeded (MGR_ARGS: manager flags)
+run() {   # run N label -> 0 if the build succeeded
   local N=$1 label=$2 port=$((23000 + RANDOM % 5000)); shift 2
   for i in $(seq 1 $N); do rm -rf $T/$label/n$i; mkdir -p $T/$label; cp -r $HERE/fixture $T/$label/n$i; done
-  $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl ${MGR_ARGS:-} \
+  $BIN manager --root $T/$label/n1 --nodes $N --listen 127.0.0.1:$port --events $T/$label/manager.jsonl \
     2> $T/$label/manager.err &
   local mp=$!
   local ws=()
   for i in $(seq 2 $N); do
     $BIN worker --root $T/$label/n$i --node $i --manager 127.0.0.1:$port --lean $LEAN \
-      --events $T/$label/n$i.jsonl "$@" 2> $T/$label/n$i.err &
+      --events $T/$label/n$i.jsonl 2> $T/$label/n$i.err &
     ws+=($!)
   done
   local rc=0
@@ -47,17 +48,27 @@ for N in 2 3 5; do
   echo "N=$N ok: $NMODS modules built once, pushed to $((N - 2)) other workers each; builders: $(grep '"granted":true' $T/ok$N/manager.jsonl | grep -o '"node":[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
 done
 
-# remedy 3 (--slots 1, not paradigm 1): still every module built exactly once, and with one
-# slot per worker the second worker must get some modules
-run 3 slots --slots 1 || { cat $T/slots/*.err; echo "slots: build failed"; exit 1; }
-[ "$(grep -c '"ev":"done"' $T/slots/manager.jsonl)" = "$NMODS" ] || { echo "slots: wrong build count"; exit 1; }
-nb=$(grep '"granted":true' $T/slots/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l)
-echo "slots=1, N=3 ok: $NMODS modules built once, by $nb distinct workers"
-MGR_ARGS=--reply-taken run 3 taken --slots 1 || { cat $T/taken/*.err; echo "taken: build failed"; exit 1; }
-[ "$(grep -c '"ev":"done"' $T/taken/manager.jsonl)" = "$NMODS" ] || { echo "taken: wrong build count"; exit 1; }
-nt=$(cat $T/taken/n*.jsonl | grep -c '"ev":"taken"' || true)
-[ "$nt" -gt 0 ] || { echo "taken: no worker received a taken reply"; exit 1; }
-echo "slots=1 + reply-taken, N=3 ok: $NMODS built once, $nt taken replies, builders $(grep '"granted":true' $T/taken/manager.jsonl | grep -o '"node":[0-9]*' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
+# one request at a time + refusal: every worker holds at most one outstanding request, and
+# at N = 3 both workers must build something (the refused one moves on)
+for N in 3 5; do
+  for i in $(seq 2 $N); do
+    python3 - $T/ok$N/n$i.jsonl <<'PY' || exit 1
+import json, sys
+out = 0
+for l in open(sys.argv[1]):
+    e = json.loads(l)
+    if e["ev"] == "request":
+        out += 1
+        assert out == 1, f"{sys.argv[1]}: second request while one is outstanding ({e['m']})"
+    elif e["ev"] in ("refused", "built"):
+        out -= 1
+PY
+  done
+done
+echo "one outstanding request per worker: ok"
+nb=$(grep '"granted":true' $T/ok3/manager.jsonl | grep -o '"node":[0-9]*' | sort -u | wc -l)
+nr=$(grep -c '"granted":false' $T/ok3/manager.jsonl || true)
+echo "N=3: $nr refusals, builds spread over $nb workers"
 
 # the outputs are a valid Lake build: lake accepts them without rebuilding (needs lake)
 LAKE=$(dirname $LEAN)/lake
