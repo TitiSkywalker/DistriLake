@@ -30,6 +30,8 @@ enum Msg {
     Build(String),
     Refuse(String),
     Bundle(String, Vec<u8>),
+    /// b(v) is on the disk this node shares: install readiness, transfer nothing
+    Ready(String),
     Built(String, crate::workspace::Compiled),
     Finish(bool),
     Lost(String),
@@ -180,6 +182,24 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
                 request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
             }
+            Msg::Ready(m) => {
+                if !dag.deps.contains_key(&m) || have.contains(&m) || slots.running.contains_key(&m)
+                {
+                    bail!("manager announced {m:?}, which is unknown, already here, or built here");
+                }
+                // the bytes are on the shared disk; the writer may not have finished yet
+                let t0 = std::time::Instant::now();
+                while !ws.has_module(&m) {
+                    if t0.elapsed() > std::time::Duration::from_secs(10) {
+                        bail!("manager announced {m:?} on the shared disk, but it is missing");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                log(json!({"ev": "ready", "m": m}));
+                trace.write(json!({"ev": "recv", "m": m, "from": 1, "bytes": 0, "shared": true}));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
+            }
             Msg::Finish(ok) => {
                 log(json!({"ev": "finish", "ok": ok, "have": have.len()}));
                 trace.write(json!({"ev": "finish", "ok": ok}));
@@ -234,6 +254,7 @@ fn reader(mut r: Reader, tx: mpsc::Sender<Msg>) {
                 Some("build") => tx.send(Msg::Build(m))?,
                 Some("refuse") => tx.send(Msg::Refuse(m))?,
                 Some("bundle") => tx.send(Msg::Bundle(m, read_bundle(&mut r)?))?,
+                Some("ready") => tx.send(Msg::Ready(m))?,
                 Some("finish") => {
                     tx.send(Msg::Finish(h["ok"].as_bool().unwrap_or(false)))?;
                     return Ok(());

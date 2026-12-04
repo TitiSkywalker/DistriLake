@@ -183,6 +183,7 @@ fn main() -> Result<()> {
         dag: dag.fingerprint(),
         costs: Some(dag::fingerprint(serde_json::to_string(&costs)?.as_bytes())),
         project: None, // the legacy subcommands do not fingerprint the project; `dlake build` does
+        supernodes: None, // legacy runs have no shared disks: every node alone
         token: token(&args),
     };
     let protocol = |args: &[String]| -> Result<u32> {
@@ -211,13 +212,38 @@ fn main() -> Result<()> {
             let modules = dag.modules.iter().cloned().collect();
             let events = events.unwrap_or_else(|| "manager.jsonl".into());
             match p {
-                1 => protocol1::manager(listen, workers, modules, events, hello, trace),
-                2 => protocol2::manager(listen, workers, modules, events, hello, trace),
+                1 => protocol1::manager(
+                    listen,
+                    workers,
+                    modules,
+                    events,
+                    hello,
+                    trace,
+                    config::Supernodes::implicit(),
+                ),
+                2 => protocol2::manager(
+                    listen,
+                    workers,
+                    modules,
+                    events,
+                    hello,
+                    trace,
+                    config::Supernodes::implicit(),
+                ),
                 _ => {
                     // the doc's t = 0.1 s unless overridden
                     let t =
                         Duration::from_secs_f64(arg(&args, "--t").map_or(Ok(0.1), |t| t.parse())?);
-                    protocol3::manager(listen, workers, modules, events, t, hello, trace)
+                    protocol3::manager(
+                        listen,
+                        workers,
+                        modules,
+                        events,
+                        t,
+                        hello,
+                        trace,
+                        config::Supernodes::implicit(),
+                    )
                 }
             }
         }
@@ -258,6 +284,7 @@ fn main() -> Result<()> {
                 protocol4::Config {
                     node,
                     peers,
+                    supers: config::Supernodes::implicit(),
                     n: n()?,
                     costs,
                     events,
@@ -321,6 +348,7 @@ fn inputs(cfg: &config::Config) -> Result<Inputs> {
             serde_json::to_string(&dl.costs)?.as_bytes(),
         )),
         project: Some(now),
+        supernodes: Some(cfg.supernodes.fingerprint()),
         token: cfg.secret.clone(),
     };
     let costs = dl.costs.clone();
@@ -471,6 +499,7 @@ fn build(args: &[String]) -> Result<()> {
         .as_ref()
         .map(|p| p.with_extension("events").to_string_lossy().into_owned())
         .unwrap_or_else(|| "build.events".to_string());
+    let supers = cfg.supernodes.clone();
     let Inputs {
         ws,
         dl: _,
@@ -484,8 +513,24 @@ fn build(args: &[String]) -> Result<()> {
         let listen = cfg.listen_addr();
         let w = cfg.worker_count();
         match cfg.protocol {
-            1 => protocol1::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
-            2 => protocol2::manager(listen, w, modules, events, hello.clone(), trace.clone())?,
+            1 => protocol1::manager(
+                listen,
+                w,
+                modules,
+                events,
+                hello.clone(),
+                trace.clone(),
+                supers.clone(),
+            )?,
+            2 => protocol2::manager(
+                listen,
+                w,
+                modules,
+                events,
+                hello.clone(),
+                trace.clone(),
+                supers.clone(),
+            )?,
             _ => protocol3::manager(
                 listen,
                 w,
@@ -494,6 +539,7 @@ fn build(args: &[String]) -> Result<()> {
                 Duration::from_secs_f64(cfg.t),
                 hello.clone(),
                 trace.clone(),
+                supers.clone(),
             )?,
         }
     } else if cfg.protocol <= 3 {
@@ -516,6 +562,7 @@ fn build(args: &[String]) -> Result<()> {
             protocol4::Config {
                 node: cfg.id,
                 peers: cfg.peers.clone(),
+                supers: supers.clone(),
                 n: cfg.n,
                 costs,
                 events: Some(events),

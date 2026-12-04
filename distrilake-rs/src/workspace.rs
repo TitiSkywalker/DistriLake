@@ -83,6 +83,14 @@ impl Workspace {
         self.root.join(format!("{}.lean", Self::rel(module)))
     }
 
+    /// Is the module's olean here — built on this node, or written to a disk it shares?
+    /// Used when a supernode companion is told that a bundle is available without a transfer.
+    pub fn has_module(&self, module: &str) -> bool {
+        self.build
+            .join(format!("lib/lean/{}.olean", Self::rel(module)))
+            .is_file()
+    }
+
     /// Compile one module with `lean`; when measuring, under `perf stat` to count its instructions.
     pub fn compile(&self, module: &str) -> Result<Compiled> {
         let rel = Self::rel(module);

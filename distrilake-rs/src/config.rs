@@ -42,6 +42,7 @@ pub struct Config {
     pub t: f64,
     pub measure: bool,
     pub lean: Option<PathBuf>,
+    pub supernodes: Supernodes,
 }
 
 impl Config {
@@ -58,6 +59,7 @@ impl Config {
             "id",
             "manager_addr",
             "worker_addr",
+            "supernode",
             "secret_key",
             "lean_project",
             "lean_dag",
@@ -93,6 +95,36 @@ impl Config {
         };
         let str_opt =
             |k: &str| -> Option<String> { v.get(k).and_then(|x| x.as_str()).map(str::to_string) };
+        // groups of nodes that share one disk (theory/protocol.md, "One Shortcut: Shared Disk")
+        let supernodes = match v.get("supernode") {
+            None => Supernodes::implicit(),
+            Some(t) => {
+                let arr = t.as_array().with_context(|| {
+                    format!("{}: supernode must be an array of groups", path.display())
+                })?;
+                let mut groups = Vec::new();
+                for g in arr {
+                    let ids = g.as_array().with_context(|| {
+                        format!(
+                            "{}: each supernode group is an array of node ids",
+                            path.display()
+                        )
+                    })?;
+                    let mut group = Vec::new();
+                    for x in ids {
+                        group.push(
+                            x.as_integer()
+                                .and_then(|i| usize::try_from(i).ok())
+                                .with_context(|| {
+                                    format!("{}: supernode ids are node indices", path.display())
+                                })?,
+                        );
+                    }
+                    groups.push(group);
+                }
+                Supernodes::new(groups).with_context(|| path.display().to_string())?
+            }
+        };
         let cfg = Config {
             protocol,
             id: int("id")?.with_context(|| format!("{}: id is required", path.display()))?,
@@ -127,6 +159,7 @@ impl Config {
                 .unwrap_or(0.1),
             measure: v.get("measure").and_then(|x| x.as_bool()).unwrap_or(false),
             lean: str_opt("lean").map(PathBuf::from),
+            supernodes,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -190,6 +223,41 @@ impl Config {
                 );
             }
         }
+        if let Some(groups) = self.supernodes.explicit() {
+            let ids: Vec<usize> = groups.iter().flatten().copied().collect();
+            let got: std::collections::BTreeSet<usize> = ids.iter().copied().collect();
+            match self.protocol {
+                1..=3 => {
+                    ensure!(
+                        !got.contains(&1),
+                        "the v1-v3 manager does not compile: keep it out of supernode"
+                    );
+                    if self.id == 1 {
+                        let w = self.workers.unwrap_or(0);
+                        let want: std::collections::BTreeSet<usize> = (2..=w + 1).collect();
+                        ensure!(
+                            got == want,
+                            "supernode must list every worker 2..={} exactly once",
+                            w + 1
+                        );
+                    } else {
+                        ensure!(
+                            got.contains(&self.id),
+                            "this node (id {}) is not in any supernode group",
+                            self.id
+                        );
+                    }
+                }
+                _ => {
+                    let want: std::collections::BTreeSet<usize> = (1..=self.peers.len()).collect();
+                    ensure!(
+                        got == want,
+                        "supernode must list every peer 1..={} exactly once",
+                        self.peers.len()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -203,6 +271,101 @@ impl Config {
 
     pub fn listen_addr(&self) -> String {
         self.listen.clone().unwrap_or_else(|| "0.0.0.0:8765".into())
+    }
+}
+
+/// Groups of nodes that share one disk (theory/protocol.md, "One Shortcut: Shared Disk").
+///
+/// A missing `supernode` key — or a partition into single nodes — is the implicit form: every
+/// node on its own. Groups are canonicalised (members ascending, groups by first member), so
+/// two configurations that describe the same partition fingerprint the same and the hello
+/// accepts them, whatever order they were written in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Supernodes {
+    groups: Option<Vec<Vec<usize>>>,
+}
+
+impl Supernodes {
+    pub fn implicit() -> Supernodes {
+        Supernodes { groups: None }
+    }
+
+    pub fn new(mut groups: Vec<Vec<usize>>) -> Result<Supernodes> {
+        ensure!(!groups.is_empty(), "supernode must list at least one group");
+        let mut seen = std::collections::BTreeSet::new();
+        for g in groups.iter_mut() {
+            ensure!(!g.is_empty(), "a supernode group cannot be empty");
+            g.sort_unstable();
+            for &id in g.iter() {
+                ensure!(seen.insert(id), "node {id} is in more than one supernode");
+            }
+        }
+        groups.sort_by_key(|g| g[0]);
+        let trivial = groups.iter().all(|g| g.len() == 1);
+        Ok(Supernodes {
+            groups: if trivial { None } else { Some(groups) },
+        })
+    }
+
+    /// The partition as the hello compares it. All-singleton partitions have the one form.
+    pub fn fingerprint(&self) -> String {
+        match &self.groups {
+            None => "singletons".into(),
+            Some(gs) => gs
+                .iter()
+                .map(|g| {
+                    g.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join("-")
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    pub fn explicit(&self) -> Option<&[Vec<usize>]> {
+        self.groups.as_deref()
+    }
+
+    /// The group `node` belongs to; a node missing from an explicit partition is alone.
+    pub fn group_of(&self, node: usize) -> Vec<usize> {
+        match &self.groups {
+            None => vec![node],
+            Some(gs) => gs
+                .iter()
+                .find(|g| g.contains(&node))
+                .cloned()
+                .unwrap_or_else(|| vec![node]),
+        }
+    }
+
+    /// For a builder: whom to send `b(v)` to, and whom to tell that it is on the shared disk.
+    /// One transfer per other supernode (to its smallest index), and a notification to every
+    /// companion — the builder's own group included, whose members never need the bytes.
+    pub fn targets(&self, builder: usize, all: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        match &self.groups {
+            None => (
+                all.iter().copied().filter(|&n| n != builder).collect(),
+                Vec::new(),
+            ),
+            Some(gs) => {
+                let mine = self.group_of(builder);
+                let mut reps = Vec::new();
+                let mut ready = Vec::new();
+                for g in gs {
+                    if *g == mine {
+                        continue;
+                    }
+                    reps.push(g[0]);
+                    ready.extend(g.iter().copied().skip(1));
+                }
+                ready.extend(mine.iter().copied().filter(|&n| n != builder));
+                reps.sort_unstable();
+                ready.sort_unstable();
+                (reps, ready)
+            }
+        }
     }
 }
 
@@ -241,6 +404,45 @@ mod tests {
         ));
         let c = Config::load(&p).unwrap();
         assert_eq!((c.id, c.n), (3, 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supernodes_canonicalise_and_target() {
+        let s = Supernodes::new(vec![vec![5, 4], vec![3, 2]]).unwrap();
+        assert_eq!(s.fingerprint(), "2-3,4-5");
+        let all = vec![2, 3, 4, 5];
+        assert_eq!(s.targets(2, &all), (vec![4], vec![3, 5]));
+        assert_eq!(s.targets(4, &all), (vec![2], vec![3, 5]));
+        // single-node groups are the implicit partition, whatever the order written
+        let single = Supernodes::new(vec![vec![3], vec![2]]).unwrap();
+        assert_eq!(single.fingerprint(), "singletons");
+        assert_eq!(single.targets(2, &all), (vec![3, 4, 5], vec![]));
+        assert!(Supernodes::new(vec![vec![2, 3], vec![3, 4]]).is_err());
+        assert!(Supernodes::new(vec![vec![2], vec![]]).is_err());
+    }
+
+    #[test]
+    fn supernode_must_cover_the_workers() {
+        let dir = std::env::temp_dir().join(format!("dl-cfgsuper-{}", std::process::id()));
+        project(&dir);
+        let ok = write(&format!(
+            "protocol = \"v2\"\nid = 1\nworkers = 3\nsupernode = [[2, 3], [4]]\nlean_project = \"{}\"\nlean_dag = \"{}/p.dlake\"\n",
+            dir.display(), dir.display()
+        ));
+        assert!(Config::load(&ok).is_ok());
+        // a worker left out of the partition is refused
+        let missing = write(&format!(
+            "protocol = \"v2\"\nid = 1\nworkers = 3\nsupernode = [[2, 3]]\nlean_project = \"{}\"\nlean_dag = \"{}/p.dlake\"\n",
+            dir.display(), dir.display()
+        ));
+        assert!(Config::load(&missing).is_err());
+        // the manager does not compile, so it cannot share a disk with workers
+        let manager = write(&format!(
+            "protocol = \"v2\"\nid = 1\nworkers = 3\nsupernode = [[1, 2], [3], [4]]\nlean_project = \"{}\"\nlean_dag = \"{}/p.dlake\"\n",
+            dir.display(), dir.display()
+        ));
+        assert!(Config::load(&manager).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

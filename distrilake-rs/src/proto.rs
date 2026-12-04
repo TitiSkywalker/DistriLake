@@ -77,13 +77,16 @@ pub struct Hello {
     /// fingerprint of the whole project (`dlake::fingerprint`). A node that sends one requires
     /// the same one; the legacy `worker`/`peer` links send none and are not compared.
     pub project: Option<String>,
+    /// the supernode partition (`config::Supernodes::fingerprint`): nodes that disagree on who
+    /// shares a disk must not build together. Optional for the legacy subcommands.
+    pub supernodes: Option<String>,
     pub token: Option<String>,
 }
 
 impl Hello {
     pub fn header(&self, node: usize) -> Value {
         json!({"op": "hello", "node": node, "dag": self.dag, "costs": self.costs,
-               "project": self.project, "token": self.token})
+               "project": self.project, "supernodes": self.supernodes, "token": self.token})
     }
 
     /// Check a received hello; returns the sender's node index.
@@ -109,6 +112,13 @@ impl Hello {
                 h["project"].as_str() == Some(project.as_str()),
                 "node {node} has a different Lean project (fingerprint {project} here, {} there)",
                 h["project"]
+            );
+        }
+        if let Some(supers) = &self.supernodes {
+            ensure!(
+                h["supernodes"].as_str() == Some(supers.as_str()),
+                "node {node} has a different supernode partition ({supers} here, {} there)",
+                h["supernodes"]
             );
         }
         Ok(node)
@@ -237,6 +247,7 @@ mod tests {
             dag: "a".into(),
             costs: Some("c".into()),
             project: Some("p".into()),
+            supernodes: Some("singletons".into()),
             token: Some("t".into()),
         };
         assert_eq!(me.check(&me.header(3)).unwrap(), 3);

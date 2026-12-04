@@ -278,6 +278,7 @@ mod tests {
             dag: "d".into(),
             costs: Some("c".into()),
             project: Some("p".into()),
+            supernodes: None,
             token: None,
         };
         let ok = trace_msg(2, &hello, &[]);

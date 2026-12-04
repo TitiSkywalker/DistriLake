@@ -13,8 +13,10 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::centralized::{manager, worker, Inputs};
+use crate::config::Supernodes;
 use crate::proto::Hello;
 
+#[allow(clippy::too_many_arguments)]
 pub fn manager(
     listen: String,
     workers: usize,
@@ -23,6 +25,7 @@ pub fn manager(
     t: Duration,
     hello: Hello,
     trace: Option<String>,
+    supers: Supernodes,
 ) -> Result<()> {
     manager::run(manager::Config {
         listen,
@@ -31,6 +34,7 @@ pub fn manager(
         events,
         policy: manager::Policy::Weighted(t),
         hello,
+        supers,
         protocol: 3,
         trace,
     })

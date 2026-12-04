@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 
 use crate::centralized::{manager, worker, Inputs};
+use crate::config::Supernodes;
 use crate::proto::Hello;
 
 pub fn manager(
@@ -19,6 +20,7 @@ pub fn manager(
     events: String,
     hello: Hello,
     trace: Option<String>,
+    supers: Supernodes,
 ) -> Result<()> {
     manager::run(manager::Config {
         listen,
@@ -27,6 +29,7 @@ pub fn manager(
         events,
         policy: manager::Policy::Fcfs,
         hello,
+        supers,
         protocol: 2,
         trace,
     })

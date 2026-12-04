@@ -39,6 +39,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::common::{accept, arrived, dial, Reader, Writer};
+use crate::config::Supernodes;
 use crate::dag::Dag;
 use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
 use crate::trace::{now, Trace};
@@ -54,6 +55,8 @@ pub struct Config {
     pub events: Option<String>,
     pub hello: Hello,
     pub trace: Option<String>,
+    /// who shares a disk with whom: one transfer per other supernode
+    pub supers: Supernodes,
 }
 
 enum Msg {
@@ -68,6 +71,11 @@ enum Msg {
         from: usize,
         m: String,
         b: Vec<u8>,
+    },
+    /// b(v) is on the shared disk: install readiness, transfer nothing
+    Ready {
+        from: usize,
+        m: String,
     },
     Complete {
         from: usize,
@@ -353,13 +361,32 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     );
                 }
                 running.remove(&m);
-                for (&to, w) in out.iter_mut() {
+                // one bundle per other supernode, and a notice to every companion that shares
+                // a disk with the builder or with that supernode's representative
+                let all: Vec<usize> = (1..=n_peers).collect();
+                let (reps, ready) = cfg.supers.targets(me, &all);
+                for &to in &reps {
+                    let w = out
+                        .get_mut(&to)
+                        .ok_or_else(|| anyhow::anyhow!("peer {to} is not connected"))?;
                     let s0 = now();
                     send(w, &json!({"op": "bundle", "m": m}), Some(&b))?;
                     trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": b.len(),
                                        "t0": s0, "t1": now()}));
                 }
-                log(json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": n_peers - 1}));
+                for &to in &ready {
+                    let w = out
+                        .get_mut(&to)
+                        .ok_or_else(|| anyhow::anyhow!("peer {to} is not connected"))?;
+                    let s0 = now();
+                    send(w, &json!({"op": "ready", "m": m}), None)?;
+                    trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": 0,
+                                       "t0": s0, "t1": now()}));
+                }
+                log(
+                    json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": reps.len(),
+                           "ready": ready.len()}),
+                );
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
             }
             Msg::Bundle { from, m, b } => {
@@ -380,6 +407,33 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
                 trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": b.len()}));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+            }
+            Msg::Ready { from, m } => {
+                if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
+                    bail!(
+                        "peer {from} announced {m:?}, which is unknown, already here, or built here"
+                    );
+                }
+                match decided.get(&m) {
+                    Some(&wn) if wn != from => {
+                        bail!("peer {from} announced {m}, but {wn} won its round")
+                    }
+                    Some(_) => {}
+                    None => {
+                        early.insert(m.clone(), from);
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                while !ws.has_module(&m) {
+                    if t0.elapsed() > std::time::Duration::from_secs(10) {
+                        bail!("peer {from} announced {m} on the shared disk, but it is missing");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                log(json!({"ev": "ready", "m": m, "from": from}));
+                trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": 0,
+                                   "shared": true}));
                 queue.extend(arrived(&m, &dag, &mut have, &mut missing));
             }
             Msg::Complete { from } => {
@@ -489,6 +543,7 @@ fn reader(from: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
                     m,
                     b: read_bundle(&mut r)?,
                 })?,
+                Some("ready") => tx.send(Msg::Ready { from, m })?,
                 Some("complete") => {
                     tx.send(Msg::Complete { from })?;
                 }

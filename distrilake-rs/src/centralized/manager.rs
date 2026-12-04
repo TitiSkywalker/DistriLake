@@ -29,6 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::common::{accept, Reader, Writer};
+use crate::config::Supernodes;
 use crate::proto::{read_bundle, recv_header, send, Hello};
 use crate::trace::{now, Trace};
 
@@ -69,6 +70,8 @@ pub struct Config {
     pub events: String,
     pub policy: Policy,
     pub hello: Hello,
+    /// who shares a disk with whom (theory/protocol.md): one transfer per other supernode
+    pub supers: Supernodes,
     /// protocol number, for the trace
     pub protocol: u32,
     pub trace: Option<String>,
@@ -283,15 +286,29 @@ pub fn run(cfg: Config) -> Result<()> {
                 }
                 done.insert(m.clone());
                 built += 1;
-                // push b(v) to every other worker
-                for (&n, w) in out.iter_mut() {
-                    if n != node {
-                        let s0 = crate::trace::now();
-                        send(w, &json!({"op": "bundle", "m": m}), Some(&bundle))?;
-                        trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": bundle.len(),
-                                           "t0": s0, "t1": crate::trace::now()}));
-                        log(json!({"ev": "push", "m": m, "node": n, "bytes": bundle.len()}));
-                    }
+                // b(v) to one node of every other supernode, and a notice to each companion
+                // (theory/protocol.md: nodes on one disk share the bundle without a transfer)
+                let all: Vec<usize> = out.keys().copied().collect();
+                let (reps, ready) = cfg.supers.targets(node, &all);
+                for n in reps {
+                    let w = out
+                        .get_mut(&n)
+                        .ok_or_else(|| anyhow::anyhow!("supernode target {n} is not connected"))?;
+                    let s0 = crate::trace::now();
+                    send(w, &json!({"op": "bundle", "m": m}), Some(&bundle))?;
+                    trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": bundle.len(),
+                                       "t0": s0, "t1": crate::trace::now()}));
+                    log(json!({"ev": "push", "m": m, "node": n, "bytes": bundle.len()}));
+                }
+                for n in ready {
+                    let w = out.get_mut(&n).ok_or_else(|| {
+                        anyhow::anyhow!("supernode companion {n} is not connected")
+                    })?;
+                    let s0 = crate::trace::now();
+                    send(w, &json!({"op": "ready", "m": m}), None)?;
+                    trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": 0,
+                                       "t0": s0, "t1": crate::trace::now()}));
+                    log(json!({"ev": "ready", "m": m, "node": n}));
                 }
             }
             Ok(Msg::Gone { node, err }) => break Err(anyhow!("worker {node} disconnected: {err}")),
