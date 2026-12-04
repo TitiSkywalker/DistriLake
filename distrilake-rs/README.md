@@ -89,7 +89,7 @@ distrilake trace RUN.jsonl PEER_TRACE...                   # protocol 4
 | `workspace.rs` | how a node calls `lean` (LEAN_PATH, per-library `leanOptions`, Lake's output layout) |
 | `proto.rs` | wire format, bundle packing |
 | `main.rs` | command line, loading `w(v)`; dispatches to the protocol files |
-| `viz/timeline.py` | figure of a run from its trace (time or instruction axis, per-worker load) |
+| `viz/timeline.py` | figure of a run from its trace (progress, cluster load, per-worker load) |
 | `viz/video.py` | MP4 of a run: slots, caches filling by bytes, upload/download flights |
 
 Each `protocolK.rs` starts with that protocol's rules from the doc. Protocols 1–3 differ only in the
@@ -109,13 +109,13 @@ to that peer. Across hosts the merge compares wall clocks, so it is as good as t
 synchronisation.
 
 ```
-python viz/timeline.py RUN.jsonl run.png [--x instr]
+python viz/timeline.py RUN.jsonl run.png [--slots N]
 python viz/video.py RUN.jsonl run.mp4 [--speed 10] [--fps 30]
 ```
 
 The scripts need `matplotlib`, `numpy`, `Pillow` and `imageio-ffmpeg` (on this machine:
-`/data/liguchan/miniconda/envs/normal/bin/python`). The trace has no instruction counts,
-so only the time axis can be drawn.
+`/data/liguchan/miniconda/envs/normal/bin/python`). The trace carries times and sizes only, so the figure is
+wall time against modules and running compiles.
 
 **Tests:** `cargo test` (bundle format and malformed bundles/frames, the hello check, DAG
 loading, import header parsing) and `tests/e2e.sh` (real `lean`, one host). Every protocol runs on `tests/fixture` (7 modules) and protocols 2–4 also on `tests/wide` (18
