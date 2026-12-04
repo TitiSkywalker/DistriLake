@@ -15,8 +15,8 @@ replaced that code) and 2.1, 2.2, 2.3, 2.5, 2.6, 2.7, 2.8. Verified on the merge
 **Open by choice:** 2.4 — implemented, reviewed, and withdrawn (see the note there): bincode
 takes away the op discriminator, so different protocols' messages decode into each other and the
 loud "unexpected op" check disappears, and bincode 1.3's decode-side limit is inert for slice
-input, so the documented allocation bound would be false. 2.9 stays optional: socket2, rayon,
-path-clean and backoff would each buy a few lines for a dependency and a behaviour change.
+input, so the documented allocation bound would be false. 2.9: socket2 (keepalive) and rayon
+(the import batches) are applied; perf's JSON output, path-clean and backoff remain optional.
 
 Note the deliberate migration from 2.8: `dlake::VERSION` is now 2 and fingerprints are blake3
 (64 hex characters), so a `.dlake` written before this change is refused on purpose. Regenerate it
@@ -255,8 +255,8 @@ binary versions must not build together (they already refuse, but see 2.4).
 | crate | replaces | note |
 |---|---|---|
 | `serde_json` (already a dep) + `perf stat -j` | `parse_perf` (`workspace.rs:221-237`) | perf emits one JSON object per event with `-j`; the CSV parser and its "`<not supported>`" special case go away |
-| `socket2` | raw `set_nodelay`/timeouts (`comm/mod.rs:175-176`) | enables TCP keepalive, which is the only way a silent peer is ever noticed; it does not fix protocol 4's blocking-round semantics, but makes the failure visible |
-| `rayon` | `std::thread::scope` batching (`lean_imports.rs:61-86`) | the parallel import dump is a clean `par_iter().map(batch).collect::<Result<_>>()`; worth it only if more batch work follows |
+| `socket2` — done | raw `set_nodelay`/timeouts (`comm/mod.rs:175-176`) | enables TCP keepalive, which is the only way a silent peer is ever noticed; it does not fix protocol 4's blocking-round semantics, but makes the failure visible |
+| `rayon` — done | `std::thread::scope` batching (`lean_imports.rs:61-86`) | the parallel import dump is a clean `par_iter().map(batch).collect::<Result<_>>()`; worth it only if more batch work follows |
 | `path-clean` / `camino` | bundle name checks (`proto.rs:164-170`) | `Component::Normal`-only, UTF-8 paths; the hand check is correct today, this makes it obvious |
 | `backoff` | `connect` backoff (`comm/mod.rs:203-216`), `retry` (`merge_trace.rs:175-185`) | two copies of the same 12-line loop; low value, listed for completeness |
 

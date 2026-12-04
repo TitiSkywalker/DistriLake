@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
+use socket2::{SockRef, TcpKeepalive};
 
 use crate::proto::{recv_header, send, Hello};
 
@@ -173,7 +174,7 @@ fn handshake(
     hello: &Hello,
     admit: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Peer> {
-    s.set_nodelay(true)?;
+    tune(&s)?;
     s.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut w = BufWriter::with_capacity(1 << 20, s.try_clone()?);
     let mut r = BufReader::with_capacity(1 << 20, s.try_clone()?);
@@ -200,13 +201,24 @@ fn handshake(
     }
 }
 
+/// Socket options every node-to-node connection gets: no Nagle delay (the header messages are
+/// small and latency matters), and TCP keepalive — the only way a peer that vanished without
+/// closing its socket is noticed. Without it a build waits on that peer forever.
+fn tune(s: &TcpStream) -> std::io::Result<()> {
+    s.set_nodelay(true)?;
+    let keep = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    SockRef::from(s).set_tcp_keepalive(&keep)
+}
+
 /// TCP connect with backoff, for callers that bring their own first message (the trace merge).
 pub fn connect(addr: &str) -> Result<TcpStream> {
     let mut last = None;
     for attempt in 0..60u32 {
         match TcpStream::connect(addr) {
             Ok(s) => {
-                s.set_nodelay(true)?;
+                tune(&s)?;
                 return Ok(s);
             }
             Err(e) => last = Some(e),
@@ -275,5 +287,21 @@ mod tests {
             assert_eq!(op, "x");
             assert_eq!(b, b"hi");
         }
+    }
+
+    /// Both the dial and the accept path take the socket options: Nagle off, keepalive on.
+    #[test]
+    fn connections_take_the_socket_options() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            tune(&s).unwrap();
+            assert!(SockRef::from(&s).keepalive().unwrap());
+        });
+        let c = TcpStream::connect(addr).unwrap();
+        tune(&c).unwrap();
+        assert!(SockRef::from(&c).keepalive().unwrap());
+        server.join().unwrap();
     }
 }

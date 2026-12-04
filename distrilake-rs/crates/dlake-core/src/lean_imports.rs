@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 
 const SCRIPT: &str = r#"import Lean
 open Lean Elab System
@@ -64,17 +65,16 @@ pub fn imports(
     }
     let per = files.len().div_ceil(workers);
     let parts: Vec<&[String]> = files.chunks(per).collect();
-    let results: Vec<Result<BTreeMap<String, Vec<String>>>> = std::thread::scope(|s| {
-        let handles: Vec<_> = parts
-            .iter()
-            .map(|part| s.spawn(move || batch(lean, root, part)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(anyhow!("the import parser panicked")))
-            })
+    // the pool is sized like the thread count this used to spawn, so the number of `lean`
+    // processes stays bounded; rayon only replaces the spawn-and-join bookkeeping
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .context("creating the import parser pool")?;
+    let results: Vec<Result<BTreeMap<String, Vec<String>>>> = pool.install(|| {
+        parts
+            .par_iter()
+            .map(|part| batch(lean, root, part))
             .collect()
     });
     let mut out = BTreeMap::new();
@@ -144,6 +144,10 @@ mod tests {
     use super::{batch, imports};
     use std::path::Path;
 
+    /// The temp-dir check and the parallel-batch test must not observe each other's
+    /// `dl-imports-*` directories, so they take turns.
+    static TEMP_DIRS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The `dl-imports-*` entries of the system temp dir, to check that none is left behind.
     fn import_dirs() -> Vec<std::ffi::OsString> {
         let mut names: Vec<_> = std::fs::read_dir(std::env::temp_dir())
@@ -164,6 +168,7 @@ mod tests {
 
     #[test]
     fn a_failed_batch_removes_its_temp_dir() {
+        let _temp = TEMP_DIRS.lock().unwrap();
         let before = import_dirs();
         let files = vec!["A.lean".to_string()];
         let err = batch(Path::new("/nonexistent/lean"), Path::new("."), &files).unwrap_err();
@@ -173,5 +178,20 @@ mod tests {
             "{msg}"
         );
         assert_eq!(import_dirs(), before, "the batch left a temp dir behind");
+    }
+
+    /// More files than one batch holds take the rayon path; a fake `lean` keeps it cheap.
+    #[cfg(unix)]
+    #[test]
+    fn many_files_are_split_over_parallel_batches() {
+        use std::os::unix::fs::PermissionsExt;
+        let _temp = TEMP_DIRS.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("lean");
+        std::fs::write(&fake, "#!/bin/sh\ncat >/dev/null\nprintf '{}'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let files: Vec<String> = (0..2001).map(|i| format!("M{i}.lean")).collect();
+        let out = imports(&fake, dir.path(), &files).unwrap();
+        assert!(out.is_empty());
     }
 }
