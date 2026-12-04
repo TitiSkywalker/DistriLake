@@ -17,7 +17,8 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::json;
 
 use crate::proto::{recv_header, send, Hello};
 
@@ -35,8 +36,8 @@ pub struct Sender {
 }
 
 impl Sender {
-    /// The node-to-node primitive: one header, optionally followed by one bundle frame.
-    pub fn send(&mut self, header: &Value, bundle: Option<&[u8]>) -> Result<()> {
+    /// The node-to-node primitive: one typed message, optionally followed by one bundle frame.
+    pub fn send<T: Serialize>(&mut self, header: &T, bundle: Option<&[u8]>) -> Result<()> {
         send(&mut self.w, header, bundle)
             .with_context(|| format!("sending to node {} ({})", self.node, self.addr))
     }
@@ -71,10 +72,10 @@ impl Peer {
 /// The list primitive: send `header` (and `bundle`, if any) to every node in `targets`.
 /// Every target must be connected. Returns, per target, (node, send start, send end) in the
 /// trace clock, so a protocol can record what it sent without owning the socket.
-pub fn broadcast(
+pub fn broadcast<T: Serialize>(
     out: &mut BTreeMap<usize, Sender>,
     targets: &[usize],
-    header: &Value,
+    header: &T,
     bundle: Option<&[u8]>,
 ) -> Result<Vec<(usize, f64, f64)>> {
     let mut sent = Vec::with_capacity(targets.len());

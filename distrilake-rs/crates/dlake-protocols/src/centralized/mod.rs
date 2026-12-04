@@ -5,6 +5,7 @@
 //! (`protocol1.rs`, `protocol2.rs`, `protocol3.rs`) states its rule and fixes these settings.
 
 pub mod manager;
+pub mod msg;
 pub mod worker;
 
 use crate::dag::Dag;

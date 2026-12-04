@@ -36,13 +36,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::comm::{accept, broadcast, dial, Reader, Sender};
 use crate::common::arrived;
 use crate::config::Supernodes;
 use crate::dag::Dag;
-use crate::proto::{bundle, read_bundle, recv_header, unbundle, Hello};
+use crate::proto::{bundle, read_bundle, recv_msg, unbundle, Hello};
 use crate::trace::Trace;
 use crate::workspace::Workspace;
 
@@ -58,6 +59,27 @@ pub struct Config {
     pub trace: Option<String>,
     /// who shares a disk with whom: one transfer per other supernode
     pub supers: Supernodes,
+}
+
+/// The messages workers exchange in protocol 4. `workload: None` is a give-up; it is
+/// serialized as `null`, as the previous `json!` did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PeerMsg {
+    Vote {
+        m: String,
+        #[serde(default)]
+        round: u64,
+        #[serde(default)]
+        workload: Option<u64>,
+    },
+    Bundle {
+        m: String,
+    },
+    Ready {
+        m: String,
+    },
+    Complete,
 }
 
 enum Msg {
@@ -230,7 +252,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             }
             let wl = workload!();
             send_all!(
-                json!({"op": "vote", "m": m, "round": a, "workload": wl}),
+                PeerMsg::Vote {
+                    m: m.clone(),
+                    round: a,
+                    workload: Some(wl)
+                },
                 None
             );
             log(json!({"ev": "request", "m": m, "round": a, "workload": wl}));
@@ -265,7 +291,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
 
         // 2. done?
         if have.len() == total && !announced {
-            send_all!(json!({"op": "complete"}), None);
+            send_all!(PeerMsg::Complete, None);
             announced = true;
             log(json!({"ev": "complete", "have": have.len()}));
         }
@@ -314,7 +340,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                         None
                     };
                     send_all!(
-                        json!({"op": "vote", "m": m, "round": round, "workload": mine}),
+                        PeerMsg::Vote {
+                            m: m.clone(),
+                            round,
+                            workload: mine
+                        },
                         None
                     );
                     log(
@@ -371,13 +401,13 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 let all: Vec<usize> = (1..=n_peers).collect();
                 let (reps, ready) = cfg.supers.targets(me, &all);
                 for (to, t0, t1) in
-                    broadcast(&mut out, &reps, &json!({"op": "bundle", "m": m}), Some(&b))?
+                    broadcast(&mut out, &reps, &PeerMsg::Bundle { m: m.clone() }, Some(&b))?
                 {
                     trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": b.len(),
                                        "t0": t0, "t1": t1}));
                 }
                 for (to, t0, t1) in
-                    broadcast(&mut out, &ready, &json!({"op": "ready", "m": m}), None)?
+                    broadcast(&mut out, &ready, &PeerMsg::Ready { m: m.clone() }, None)?
                 {
                     trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": 0,
                                        "t0": t0, "t1": t1}));
@@ -528,25 +558,22 @@ fn try_decide(
 fn reader(from: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
-            let h = recv_header(&mut r)?;
-            let m = h["m"].as_str().unwrap_or_default().to_string();
-            match h["op"].as_str() {
-                Some("vote") => tx.send(Msg::Vote {
+            match recv_msg::<PeerMsg>(&mut r)? {
+                PeerMsg::Vote { m, round, workload } => tx.send(Msg::Vote {
                     from,
                     m,
-                    round: h["round"].as_u64().unwrap_or(0),
-                    workload: h["workload"].as_u64(),
+                    round,
+                    workload,
                 })?,
-                Some("bundle") => tx.send(Msg::Bundle {
+                PeerMsg::Bundle { m } => tx.send(Msg::Bundle {
                     from,
                     m,
                     b: read_bundle(&mut r)?,
                 })?,
-                Some("ready") => tx.send(Msg::Ready { from, m })?,
-                Some("complete") => {
+                PeerMsg::Ready { m } => tx.send(Msg::Ready { from, m })?,
+                PeerMsg::Complete => {
                     tx.send(Msg::Complete { from })?;
                 }
-                op => bail!("unexpected op {op:?}"),
             }
         }
     })();
@@ -557,5 +584,51 @@ fn reader(from: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
             from,
             err: format!("{}", anyhow!(e)),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wire_shape_is_unchanged() {
+        assert_eq!(
+            serde_json::to_value(PeerMsg::Vote {
+                m: "A".into(),
+                round: 2,
+                workload: Some(9)
+            })
+            .unwrap(),
+            json!({"op": "vote", "m": "A", "round": 2, "workload": 9})
+        );
+        // a give-up keeps the explicit null the old json! produced
+        assert_eq!(
+            serde_json::to_value(PeerMsg::Vote {
+                m: "A".into(),
+                round: 2,
+                workload: None
+            })
+            .unwrap(),
+            json!({"op": "vote", "m": "A", "round": 2, "workload": null})
+        );
+        assert_eq!(
+            serde_json::to_value(PeerMsg::Ready { m: "A".into() }).unwrap(),
+            json!({"op": "ready", "m": "A"})
+        );
+        assert_eq!(
+            serde_json::to_value(PeerMsg::Complete).unwrap(),
+            json!({"op": "complete"})
+        );
+    }
+
+    #[test]
+    fn other_protocols_messages_are_refused() {
+        for op in ["build", "refuse", "request", "done", "finish"] {
+            assert!(
+                serde_json::from_value::<PeerMsg>(json!({"op": op, "m": "A"})).is_err(),
+                "{op}"
+            );
+        }
     }
 }

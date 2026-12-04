@@ -20,10 +20,11 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::msg::CentralMsg;
 use crate::comm::{dial, Reader, Sender};
 use crate::common::arrived;
 use crate::dag::Dag;
-use crate::proto::{bundle, read_bundle, recv_header, unbundle, Hello};
+use crate::proto::{bundle, read_bundle, recv_msg, unbundle, Hello};
 use crate::trace::Trace;
 use crate::workspace::Workspace;
 
@@ -162,9 +163,13 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 );
                 log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(),
                            "seconds": c.seconds}));
-                let header = json!({"op": "done", "m": m, "rc": c.rc,
-                                    "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
-                w.send(&header, Some(&b))?;
+                let done = CentralMsg::Done {
+                    m: m.clone(),
+                    rc: i64::from(c.rc),
+                    seconds: c.seconds,
+                    log: String::from_utf8_lossy(&c.log).into_owned(),
+                };
+                w.send(&done, Some(&b))?;
                 slots.running.remove(&m);
                 if c.rc == 0 {
                     queue.extend(arrived(&m, &dag, &mut have, &mut missing));
@@ -234,12 +239,15 @@ fn request_more(
         if have.contains(&m) {
             continue; // built elsewhere and already pushed here
         }
-        let mut req = json!({"op": "request", "m": m});
-        if weighted {
-            req["workload"] = json!(slots.workload());
-        }
-        w.send(&req, None)?;
-        log(json!({"ev": "request", "m": m, "workload": req["workload"]}));
+        let workload = weighted.then(|| slots.workload());
+        w.send(
+            &CentralMsg::Request {
+                m: m.clone(),
+                workload,
+            },
+            None,
+        )?;
+        log(json!({"ev": "request", "m": m, "workload": workload}));
         slots.open.insert(m);
     }
     Ok(())
@@ -248,18 +256,16 @@ fn request_more(
 fn reader(mut r: Reader, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
-            let h = recv_header(&mut r)?;
-            let m = h["m"].as_str().unwrap_or_default().to_string();
-            match h["op"].as_str() {
-                Some("build") => tx.send(Msg::Build(m))?,
-                Some("refuse") => tx.send(Msg::Refuse(m))?,
-                Some("bundle") => tx.send(Msg::Bundle(m, read_bundle(&mut r)?))?,
-                Some("ready") => tx.send(Msg::Ready(m))?,
-                Some("finish") => {
-                    tx.send(Msg::Finish(h["ok"].as_bool().unwrap_or(false)))?;
+            match recv_msg::<CentralMsg>(&mut r)? {
+                CentralMsg::Build { m } => tx.send(Msg::Build(m))?,
+                CentralMsg::Refuse { m } => tx.send(Msg::Refuse(m))?,
+                CentralMsg::Bundle { m } => tx.send(Msg::Bundle(m, read_bundle(&mut r)?))?,
+                CentralMsg::Ready { m } => tx.send(Msg::Ready(m))?,
+                CentralMsg::Finish { ok } => {
+                    tx.send(Msg::Finish(ok))?;
                     return Ok(());
                 }
-                op => bail!("unexpected op {op:?}"),
+                other => bail!("unexpected op from the manager: {other:?}"),
             }
         }
     })();

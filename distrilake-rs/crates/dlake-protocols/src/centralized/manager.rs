@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::msg::CentralMsg;
 use crate::comm::{accept, broadcast, Reader, Sender};
 use crate::config::Supernodes;
-use crate::proto::{read_bundle, recv_header, Hello};
+use crate::proto::{read_bundle, recv_msg, Hello};
 use crate::trace::{now, Trace};
 
 enum Msg {
@@ -43,7 +44,8 @@ enum Msg {
         node: usize,
         m: String,
         rc: i64,
-        header: Value,
+        seconds: f64,
+        log: String,
         bundle: Vec<u8>,
         /// Unix times: done header read, bundle read (the upload as the manager saw it)
         up: (f64, f64),
@@ -92,11 +94,11 @@ fn assign(
     log(json!({"ev": "assign", "m": m, "node": node, "refused": losers}));
     out.get_mut(&node)
         .unwrap()
-        .send(&json!({"op": "build", "m": m}), None)?;
+        .send(&CentralMsg::Build { m: m.to_string() }, None)?;
     for &l in losers {
         out.get_mut(&l)
             .unwrap()
-            .send(&json!({"op": "refuse", "m": m}), None)?;
+            .send(&CentralMsg::Refuse { m: m.to_string() }, None)?;
     }
     Ok(())
 }
@@ -229,7 +231,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     log(json!({"ev": "refuse", "m": m, "node": node}));
                     out.get_mut(&node)
                         .unwrap()
-                        .send(&json!({"op": "refuse", "m": m}), None)?;
+                        .send(&CentralMsg::Refuse { m: m.clone() }, None)?;
                     continue;
                 }
                 match cfg.policy {
@@ -255,7 +257,8 @@ pub fn run(cfg: Config) -> Result<()> {
                 node,
                 m,
                 rc,
-                header,
+                seconds,
+                log: output,
                 bundle,
                 up,
             }) => {
@@ -265,7 +268,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 );
                 log(
                     json!({"ev": "done", "m": m, "node": node, "rc": rc, "bytes": bundle.len(),
-                           "seconds": header["seconds"]}),
+                           "seconds": seconds}),
                 );
                 if owner.get(&m) != Some(&node) || done.contains(&m) {
                     break Err(anyhow!(
@@ -275,10 +278,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     ));
                 }
                 if rc != 0 {
-                    break Err(anyhow!(
-                        "{m} failed on node {node} (rc {rc}):\n{}",
-                        header["log"].as_str().unwrap_or("")
-                    ));
+                    break Err(anyhow!("{m} failed on node {node} (rc {rc}):\n{output}"));
                 }
                 done.insert(m.clone());
                 built += 1;
@@ -289,7 +289,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 for (n, t0, t1) in broadcast(
                     &mut out,
                     &reps,
-                    &json!({"op": "bundle", "m": m}),
+                    &CentralMsg::Bundle { m: m.clone() },
                     Some(&bundle),
                 )? {
                     trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": bundle.len(),
@@ -297,7 +297,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     log(json!({"ev": "push", "m": m, "node": n, "bytes": bundle.len()}));
                 }
                 for (n, t0, t1) in
-                    broadcast(&mut out, &ready, &json!({"op": "ready", "m": m}), None)?
+                    broadcast(&mut out, &ready, &CentralMsg::Ready { m: m.clone() }, None)?
                 {
                     trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": 0,
                                        "t0": t0, "t1": t1}));
@@ -308,7 +308,7 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     };
     for w in out.values_mut() {
-        let _ = w.send(&json!({"op": "finish", "ok": result.is_ok()}), None);
+        let _ = w.send(&CentralMsg::Finish { ok: result.is_ok() }, None);
     }
     log(json!({"ev": "finish", "ok": result.is_ok(), "built": built}));
     trace.write(json!({"ev": "finish", "ok": result.is_ok()}));
@@ -318,29 +318,30 @@ pub fn run(cfg: Config) -> Result<()> {
 fn reader(node: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
     let res = (|| -> Result<()> {
         loop {
-            let h = recv_header(&mut r)?;
-            let m = h["m"].as_str().unwrap_or_default().to_string();
-            match h["op"].as_str() {
-                Some("request") => tx.send(Msg::Request {
-                    node,
+            match recv_msg::<CentralMsg>(&mut r)? {
+                CentralMsg::Request { m, workload } => {
+                    tx.send(Msg::Request { node, m, workload })?
+                }
+                CentralMsg::Done {
                     m,
-                    workload: h["workload"].as_u64(),
-                })?,
-                Some("done") => {
+                    rc,
+                    seconds,
+                    log: output,
+                } => {
                     let t_header = now();
                     let bundle = read_bundle(&mut r)?;
                     let up = (t_header, now());
-                    let rc = h["rc"].as_i64().unwrap_or(1);
                     tx.send(Msg::Done {
                         node,
                         m,
                         rc,
-                        header: h,
+                        seconds,
+                        log: output,
                         bundle,
                         up,
                     })?
                 }
-                op => bail!("unexpected op {op:?}"),
+                other => bail!("worker {node}: unexpected op {other:?}"),
             }
         }
     })();

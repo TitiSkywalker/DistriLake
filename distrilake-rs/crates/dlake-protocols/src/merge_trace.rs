@@ -20,11 +20,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::comm::{connect, Reader, Writer};
-use crate::proto::{recv_header, send, Hello};
+use crate::proto::{recv_msg, send, Hello};
 
 /// How long the merge waits for the slowest node.
 const WAIT: Duration = Duration::from_secs(300);
@@ -40,37 +41,80 @@ pub enum Role {
     Peer { addrs: Vec<String>, id: usize },
 }
 
-fn trace_msg(node: usize, hello: &Hello, records: &[Value]) -> Value {
-    json!({"op": "trace", "node": node, "dag": hello.dag, "costs": hello.costs,
-           "project": hello.project, "token": hello.token, "records": records})
+/// The two messages of the trace exchange. `records` is a list of JSON values: these are the
+/// nodes' own trace lines, deliberately unstructured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+enum TraceWire {
+    Trace {
+        node: usize,
+        dag: String,
+        #[serde(default)]
+        costs: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        supernodes: Option<String>,
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        records: Vec<Value>,
+    },
+    TraceAll {
+        #[serde(default)]
+        records: Vec<Value>,
+    },
 }
 
-fn check_msg(v: &Value, hello: &Hello, want: &str) -> Result<usize> {
-    ensure!(v["op"] == want, "expected {want:?}, got {:?}", v["op"]);
-    let node = v["node"].as_u64().context("trace message without node")? as usize;
-    ensure!(
-        v["token"].as_str() == hello.token.as_deref(),
-        "node {node}: wrong or missing token"
-    );
-    ensure!(
-        v["dag"].as_str() == Some(hello.dag.as_str()),
-        "node {node} has a different DAG"
-    );
-    ensure!(
-        v["costs"].as_str() == hello.costs.as_deref(),
-        "node {node} has different costs w(v)"
-    );
+fn trace_msg(node: usize, hello: &Hello, records: &[Value]) -> TraceWire {
+    TraceWire::Trace {
+        node,
+        dag: hello.dag.clone(),
+        costs: hello.costs.clone(),
+        project: hello.project.clone(),
+        supernodes: hello.supernodes.clone(),
+        token: hello.token.clone(),
+        records: records.to_vec(),
+    }
+}
+
+/// Check a `trace` message against our hello; returns its node and records.
+fn check_msg(msg: TraceWire, hello: &Hello) -> Result<(usize, Vec<Value>)> {
+    let TraceWire::Trace {
+        node,
+        dag,
+        costs,
+        project,
+        supernodes,
+        token,
+        records,
+    } = msg
+    else {
+        bail!("expected a trace message");
+    };
+    ensure!(token == hello.token, "node {node}: wrong or missing token");
+    ensure!(dag == hello.dag, "node {node} has a different DAG");
+    ensure!(costs == hello.costs, "node {node} has different costs w(v)");
     if let Some(p) = &hello.project {
         ensure!(
-            v["project"].as_str() == Some(p.as_str()),
+            project.as_deref() == Some(p.as_str()),
             "node {node} has a different Lean project"
         );
     }
-    Ok(node)
+    if let Some(s) = &hello.supernodes {
+        ensure!(
+            supernodes.as_deref() == Some(s.as_str()),
+            "node {node} has a different supernode partition"
+        );
+    }
+    Ok((node, records))
 }
 
-fn records(v: Value) -> Result<Vec<Value>> {
-    serde_json::from_value(v["records"].clone()).context("malformed trace records")
+/// The records of a reply: a `trace` from a peer, a `trace-all` from a manager.
+fn records_of(msg: TraceWire) -> Vec<Value> {
+    match msg {
+        TraceWire::Trace { records, .. } | TraceWire::TraceAll { records } => records,
+    }
 }
 
 pub fn run(role: Role, hello: Hello, local: &Path, out: Option<&Path>) -> Result<()> {
@@ -80,7 +124,7 @@ pub fn run(role: Role, hello: Hello, local: &Path, out: Option<&Path>) -> Result
             let s = connect(&manager)?;
             let (mut r, mut w) = split(s);
             send(&mut w, &trace_msg(id, &hello, &mine), None)?;
-            records(recv_header(&mut r)?)
+            Ok(records_of(recv_msg::<TraceWire>(&mut r)?))
         })
         .with_context(|| {
             format!("trace merge: exchanging records with the manager at {manager}")
@@ -107,9 +151,14 @@ pub fn run(role: Role, hello: Hello, local: &Path, out: Option<&Path>) -> Result
             }
             sort(&mut all);
             for (node, (_, w)) in seen.iter_mut() {
-                send(w, &json!({"op": "trace-all", "records": all}), None).with_context(|| {
-                    format!("trace merge: sending the merged trace to node {node}")
-                })?;
+                send(
+                    w,
+                    &TraceWire::TraceAll {
+                        records: all.clone(),
+                    },
+                    None,
+                )
+                .with_context(|| format!("trace merge: sending the merged trace to node {node}"))?;
             }
             all
         }
@@ -127,7 +176,7 @@ pub fn run(role: Role, hello: Hello, local: &Path, out: Option<&Path>) -> Result
                     let s = connect(&addrs[j - 1])?;
                     let (mut r, mut w) = split(s);
                     send(&mut w, &trace_msg(id, &hello, &mine), None)?;
-                    records(recv_header(&mut r)?)
+                    Ok(records_of(recv_msg::<TraceWire>(&mut r)?))
                 })
                 .with_context(|| format!("trace merge: exchanging records with peer {j}"))?;
                 all.append(&mut theirs);
@@ -210,10 +259,10 @@ fn accept_trace(
                 s.set_nonblocking(false)?;
                 s.set_read_timeout(Some(HELLO))?;
                 let (mut r, w) = split(s);
-                match recv_header(&mut r).and_then(|v| {
-                    let node = check_msg(&v, hello, "trace")?;
+                match recv_msg::<TraceWire>(&mut r).and_then(|msg| {
+                    let (node, recs) = check_msg(msg, hello)?;
                     admit(node)?;
-                    records(v).map(|recs| (node, recs))
+                    Ok((node, recs))
                 }) {
                     Ok((node, recs)) => {
                         s_ref(&r)?;
@@ -271,6 +320,7 @@ fn write(path: &Path, recs: &[Value]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn rejects_foreign_fingerprints() {
@@ -282,12 +332,37 @@ mod tests {
             token: None,
         };
         let ok = trace_msg(2, &hello, &[]);
-        assert_eq!(check_msg(&ok, &hello, "trace").unwrap(), 2);
+        assert_eq!(check_msg(ok.clone(), &hello).unwrap().0, 2);
         // the build's hello is not a trace message
-        assert!(check_msg(&json!({"op": "hello", "node": 2}), &hello, "trace").is_err());
+        assert!(serde_json::from_value::<TraceWire>(json!({"op": "hello", "node": 2})).is_err());
         let mut other = hello.clone();
         other.project = Some("q".into());
-        assert!(check_msg(&ok, &other, "trace").is_err());
+        assert!(check_msg(ok.clone(), &other).is_err());
+        // a different supernode partition is refused too
+        let mut supers = hello.clone();
+        supers.supernodes = Some("2-3".into());
+        assert!(check_msg(ok, &supers).is_err());
+    }
+
+    #[test]
+    fn trace_messages_keep_their_wire_shape() {
+        let hello = Hello {
+            dag: "d".into(),
+            costs: None,
+            project: None,
+            supernodes: None,
+            token: None,
+        };
+        let v = serde_json::to_value(trace_msg(3, &hello, &[json!({"ev": "run"})])).unwrap();
+        assert_eq!(v["op"], "trace");
+        assert_eq!(v["node"], 3);
+        assert_eq!(v["records"][0]["ev"], "run");
+        let all = serde_json::to_value(TraceWire::TraceAll {
+            records: vec![json!({"ts": 1.0})],
+        })
+        .unwrap();
+        assert_eq!(all["op"], "trace-all");
+        assert_eq!(all["records"][0]["ts"], 1.0);
     }
 
     #[test]

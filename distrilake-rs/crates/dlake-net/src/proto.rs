@@ -57,7 +57,11 @@ pub fn read_bundle(r: &mut impl Read) -> io::Result<Vec<u8>> {
     read_frame(r, MAX_BUNDLE)
 }
 
-pub fn send(w: &mut impl Write, header: &Value, bundle: Option<&[u8]>) -> io::Result<()> {
+pub fn send<T: serde::Serialize>(
+    w: &mut impl Write,
+    header: &T,
+    bundle: Option<&[u8]>,
+) -> io::Result<()> {
     write_frame(w, &serde_json::to_vec(header).expect("json"))?;
     if let Some(b) = bundle {
         write_frame(w, b)?;
@@ -66,6 +70,12 @@ pub fn send(w: &mut impl Write, header: &Value, bundle: Option<&[u8]>) -> io::Re
 }
 
 pub fn recv_header(r: &mut impl Read) -> Result<Value> {
+    Ok(serde_json::from_slice(&read_frame(r, MAX_HEADER)?)?)
+}
+
+/// Read one header frame as a typed message. The frame's size limit is the one [`recv_header`]
+/// uses, so a typed reader keeps the same bound on what a peer can make this node allocate.
+pub fn recv_msg<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T> {
     Ok(serde_json::from_slice(&read_frame(r, MAX_HEADER)?)?)
 }
 

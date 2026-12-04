@@ -214,6 +214,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "dlake-core",
+ "serde",
  "serde_json",
 ]
 
@@ -224,6 +225,7 @@ dependencies = [
  "anyhow",
  "dlake-core",
  "dlake-net",
+ "serde",
  "serde_json",
 ]
 

@@ -6,12 +6,12 @@ move.
 
 ## Progress
 
-**Done:** 1.1, 1.2, 1.4, 2.1, 2.2, 2.5, 2.6, 2.7, 2.8. The progress-bar double-print under 1.7 is
-moot (indicatif replaced that code). Verified on the merged tree: `cargo test --workspace`
-(33 core + 6 net + 2 protocols), `cargo clippy --workspace --all-targets`, `cargo fmt --check`,
-and `tests/e2e.sh`, `tests/dlake_e2e.sh`, `tests/supernode_e2e.sh` all pass.
+**Done:** 1.1, 1.2, 1.4, 1.5, 2.1, 2.2, 2.3, 2.5, 2.6, 2.7, 2.8. The progress-bar double-print
+under 1.7 is moot (indicatif replaced that code). Verified on the merged tree: `cargo test
+--workspace` (33 core + 6 net + 8 protocols), `cargo clippy --workspace --all-targets`,
+`cargo fmt --check`, and `tests/e2e.sh`, `tests/dlake_e2e.sh`, `tests/supernode_e2e.sh` all pass.
 
-**Open:** 1.3, 1.5, 1.6, the rest of 1.7, 2.3, 2.4, 2.9.
+**Open:** 1.3, 1.6, the rest of 1.7, 2.4, 2.9.
 
 Note the deliberate migration from 2.8: `dlake::VERSION` is now 2 and fingerprints are blake3
 (64 hex characters), so a `.dlake` written before this change is refused on purpose. Regenerate it
@@ -81,7 +81,7 @@ if let Some(w) = self.workers { ensure!(self.id >= 2 && self.id <= w + 1, ...) }
 which can never run. The id range is only enforced later by the manager's `admit` (or not at all
 until then). Either drop the branch or let the worker declare `workers` so the check is real.
 
-### 1.5 Trace messages skip the supernode fingerprint (low)
+### 1.5 Trace messages skip the supernode fingerprint (low) — done
 
 `merge_trace.rs:43-46` builds the exchange message with `dag`, `costs`, `project` and `token`, but
 no `supernodes`, and `check_msg` (`merge_trace.rs:48-70`) compares exactly those. `Hello::check`
@@ -163,7 +163,7 @@ struct RawConfig {
 `serde_path_to_error` gives the key name in the error. ~50 lines removed. This also fixes 1.4
 naturally (the `workers`/role rules become explicit in `validate`).
 
-### 2.3 `serde` enums — the wire messages
+### 2.3 `serde` enums — the wire messages — done
 
 Today every message is built with `json!` and read with `h["op"].as_str()` plus per-field
 `as_u64()`/`as_str()` defaults (`manager.rs:318-353`, `worker.rs:248-269`, `protocol4.rs:528-561`,
@@ -179,6 +179,12 @@ enum ToWorker { Build { m: String }, Refuse { m: String }, Bundle { m: String },
 Wins: exhaustiveness (a new op cannot be forgotten on one side), no stringly-typed dispatch, and
 the `done` log/seconds fields become typed. This is a safety win first; the line count is roughly
 neutral because the enum definitions cost lines.
+
+Done as `CentralMsg` (`centralized/msg.rs`), `PeerMsg` (`protocol4.rs`) and `TraceWire`
+(`merge_trace.rs`); the tests assert the JSON keeps the old shape, including the request that
+omits `workload` and the vote that keeps `null`. The trace exchange now also checks the supernode
+fingerprint (1.5). The hello stays a `Value`, because its check reports field-by-field mismatches,
+and trace records stay `Vec<Value>` because they are deliberately unstructured.
 
 ### 2.4 `bincode` (or `postcard`) — header and bundle payloads
 
