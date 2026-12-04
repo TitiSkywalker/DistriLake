@@ -26,7 +26,7 @@ Usage:
   sim.py PROJECT.dlake --sweep 1,2,4,8,16    # makespan and speedup against N
   sim.py --selftest
 
-Supernodes: `--supernode '2-3,4-5'` (or `supernode` in the config) groups nodes that share a
+Supernodes: `--supernode '2-3,4-5'  (a-b is the inclusive range)` (or `supernode` in the config) groups nodes that share a
 disk; a bundle then crosses the network once per other group, and its companions are only
 notified.
 
@@ -115,7 +115,8 @@ def load_sizes(path):
 class Sim:
     """Discrete-event run of one protocol. Every event is typed; ties break by module name."""
 
-    def __init__(self, g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None):
+    def __init__(self, g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None,
+                 keep_trace=True):
         assert protocol in (1, 2, 3, 4)
         self.g = g
         self.protocol = protocol
@@ -127,6 +128,7 @@ class Sim:
         self.t_window = t_window
         # supernodes: groups of nodes on one disk (None = every node alone)
         self.groups = groups
+        self.keep_trace = keep_trace
         self.c = {m: g.w[m] / i for m in g.mods}
         # v1-v3: manager id 1, workers 2..N+1. v4: peers 1..N.
         self.ids = list(range(2, workers + 2)) if protocol <= 3 else list(range(1, workers + 1))
@@ -191,7 +193,8 @@ class Sim:
         return t0, t0 + dur
 
     def note(self, **rec):
-        self.trace.append(rec)
+        if self.keep_trace:
+            self.trace.append(rec)
 
     # ---- actions ---------------------------------------------------------------------
     def start(self, v, m, t):
@@ -403,8 +406,9 @@ class Sim:
         return all(len(self.have[v]) == len(self.g.mods) for v in self.ids)
 
 
-def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None):
-    s = Sim(g, protocol, workers, n, i, bandwidth, latency, t_window, groups)
+def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None,
+             keep_trace=True):
+    s = Sim(g, protocol, workers, n, i, bandwidth, latency, t_window, groups, keep_trace)
     makespan = s.run()
     W = g.work(i)
     CP = g.critical_path(i)
@@ -423,9 +427,16 @@ def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window, groups=No
         "cores_per_node": (W / (makespan * workers)) if makespan else 0.0,
         # share of the nodes x n slots that were compiling
         "slot_utilization": (W / (makespan * workers * s.n)) if makespan else 0.0,
-        "busy": {f"n{v}": (s.busy[v] / makespan if makespan else 0.0) for v in s.ids},
+        # per-node detail only for small clusters; a 1,000-node run must not dump 1,000 lines
+        "busy": (
+            {f"n{v}": (s.busy[v] / makespan if makespan else 0.0) for v in s.ids}
+            if len(s.ids) <= 16
+            else {
+                "mean": (sum(s.busy.values()) / len(s.ids) / makespan) if makespan else 0.0,
+                "max": (max(s.busy.values()) / makespan) if makespan else 0.0,
+            }
+        ),
         "trace": s.trace,
-        "ids": s.ids,
     }
 
 
@@ -489,7 +500,15 @@ def parse_groups(groups, workers, protocol):
     """Canonical supernode partition; it must cover every builder exactly once."""
     first = 2 if protocol <= 3 else 1
     ids = list(range(first, workers + first))
-    groups = sorted((sorted(int(x) for x in g) for g in groups), key=lambda g: g[0])
+    # from the CLI a group is "a-b" (inclusive range) or "a"; from a config it is a list of ids
+    expanded = []
+    for g in groups:
+        if isinstance(g, str):
+            a, _, b = g.partition("-")
+            expanded.append(list(range(int(a), int(b) + 1)) if b else [int(a)])
+        else:
+            expanded.append(sorted(int(x) for x in g))
+    groups = sorted(expanded, key=lambda g: g[0])
     flat = [i for g in groups for i in g]
     if sorted(flat) != ids:
         sys.exit(f"supernode must list each builder {ids[0]}..{ids[-1]} exactly once "
@@ -549,14 +568,15 @@ def main():
     tw = tw if tw is not None else 0.1
 
     if a.supernode:
-        groups = [[int(x) for x in part.split("-")] for part in a.supernode.split(",") if part]
+        groups = [part for part in a.supernode.split(",") if part]
     counts = [int(x) for x in a.sweep.split(",")] if a.sweep else [workers]
     if groups and len(counts) > 1:
         sys.exit("--supernode needs a single node count: give --workers or one --sweep value")
     groups = parse_groups(groups, workers, protocol) if groups else None
     rows = []
     for count in counts:
-        r = simulate(g, protocol, count, n, a.i, a.bandwidth, a.latency, tw, groups)
+        r = simulate(g, protocol, count, n, a.i, a.bandwidth, a.latency, tw, groups,
+                     keep_trace=bool(a.trace))
         if a.trace and count == counts[-1]:
             with open(a.trace, "w") as f:
                 f.write(json.dumps({
