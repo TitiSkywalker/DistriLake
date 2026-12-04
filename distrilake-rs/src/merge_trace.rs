@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{connect, Reader, Writer};
+use crate::comm::{connect, Reader, Writer};
 use crate::proto::{recv_header, send, Hello};
 
 /// How long the merge waits for the slowest node.

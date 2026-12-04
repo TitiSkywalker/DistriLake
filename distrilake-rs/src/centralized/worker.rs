@@ -20,9 +20,10 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{arrived, dial, Reader, Writer};
+use crate::comm::{dial, Reader, Sender};
+use crate::common::arrived;
 use crate::dag::Dag;
-use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
+use crate::proto::{bundle, read_bundle, recv_header, unbundle, Hello};
 use crate::trace::Trace;
 use crate::workspace::Workspace;
 
@@ -71,7 +72,8 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     if cfg.n == 0 {
         bail!("n must be at least 1");
     }
-    let (_manager, r, mut w) = dial(&cfg.manager, cfg.node, &cfg.hello)?;
+    let peer = dial(&cfg.manager, cfg.node, &cfg.hello)?;
+    let (r, mut w) = peer.split();
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
@@ -162,7 +164,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                            "seconds": c.seconds}));
                 let header = json!({"op": "done", "m": m, "rc": c.rc,
                                     "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
-                send(&mut w, &header, Some(&b))?;
+                w.send(&header, Some(&b))?;
                 slots.running.remove(&m);
                 if c.rc == 0 {
                     queue.extend(arrived(&m, &dag, &mut have, &mut missing));
@@ -224,7 +226,7 @@ fn request_more(
     queue: &mut VecDeque<String>,
     have: &BTreeSet<String>,
     weighted: bool,
-    w: &mut Writer,
+    w: &mut Sender,
     log: &mut dyn FnMut(Value),
 ) -> Result<()> {
     while !slots.full() {
@@ -236,7 +238,7 @@ fn request_more(
         if weighted {
             req["workload"] = json!(slots.workload());
         }
-        send(w, &req, None)?;
+        w.send(&req, None)?;
         log(json!({"ev": "request", "m": m, "workload": req["workload"]}));
         slots.open.insert(m);
     }

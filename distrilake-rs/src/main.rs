@@ -47,6 +47,7 @@
 //! .lake/packages.
 
 mod centralized;
+mod comm;
 mod common;
 mod config;
 mod costs;
@@ -167,6 +168,9 @@ fn main() -> Result<()> {
                 jobs,
                 out: Some(need(&args, "--out")?),
                 events: arg(&args, "--events"),
+                resume: None,
+                resume_from: None,
+                resume_key: None,
             },
         )?;
         return Ok(());
@@ -361,7 +365,10 @@ fn inputs(cfg: &config::Config) -> Result<Inputs> {
 fn profile(args: &[String]) -> Result<()> {
     let root = positional(args, 2)
         .or_else(|| arg(args, "--root"))
-        .context("usage: dlake profile PROJECT [--out FILE] [--no-cost] [--jobs J] [--events E]")?;
+        .context(
+            "usage: dlake profile PROJECT [--out FILE] [--no-cost] [--jobs J] [--events E] \
+             [--resume-from FILE] [--no-resume]",
+        )?;
     let root = PathBuf::from(root);
     let out = arg(args, "--out").map(PathBuf::from).unwrap_or_else(|| {
         let name = root
@@ -384,6 +391,8 @@ fn profile(args: &[String]) -> Result<()> {
             .unwrap_or(1),
         events: arg(args, "--events"),
         out,
+        resume: !flag(args, "--no-resume"),
+        resume_from: arg(args, "--resume-from").map(PathBuf::from),
     })
 }
 
@@ -401,7 +410,7 @@ fn check(args: &[String]) -> Result<()> {
                 .with_context(|| format!("check: bind {}", cfg.listen_addr()))?;
             let mut seen = BTreeSet::new();
             while seen.len() < w {
-                let (node, _r, _w) = common::accept_deadline(
+                let peer = comm::accept_deadline(
                     &listener,
                     1,
                     &i.hello,
@@ -416,13 +425,15 @@ fn check(args: &[String]) -> Result<()> {
                     },
                     wait,
                 )?;
+                let node = peer.node();
                 eprintln!("check: node {node} agrees on the project, the DAG and w(v)");
             }
         }
         1..=3 => {
             let manager = cfg.manager.clone().unwrap();
-            let (node, _r, _w) = common::dial(&manager, cfg.id, &i.hello)
+            let peer = comm::dial(&manager, cfg.id, &i.hello)
                 .with_context(|| format!("check: connecting to the manager at {manager}"))?;
+            let node = peer.node();
             ensure!(
                 node == 1,
                 "{manager} answered as node {node}, expected the manager (1)"
@@ -434,7 +445,7 @@ fn check(args: &[String]) -> Result<()> {
             let listener = TcpListener::bind(&addrs[me - 1])
                 .with_context(|| format!("check: bind {}", addrs[me - 1]))?;
             for j in 1..me {
-                let (got, _r, _w) = common::dial(&addrs[j - 1], me, &i.hello)?;
+                let got = comm::dial(&addrs[j - 1], me, &i.hello)?.node();
                 ensure!(
                     got == j,
                     "{} answered as node {got}, expected {j}",
@@ -443,7 +454,7 @@ fn check(args: &[String]) -> Result<()> {
             }
             let mut seen = BTreeSet::new();
             while seen.len() < addrs.len() - me {
-                let (node, _r, _w) = common::accept_deadline(
+                let peer = comm::accept_deadline(
                     &listener,
                     me,
                     &i.hello,
@@ -459,6 +470,7 @@ fn check(args: &[String]) -> Result<()> {
                     },
                     wait,
                 )?;
+                let node = peer.node();
                 eprintln!("check: peer {node} agrees on the project, the DAG and w(v)");
             }
         }

@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{accept, Reader, Writer};
+use crate::comm::{accept, broadcast, Reader, Sender};
 use crate::config::Supernodes;
-use crate::proto::{read_bundle, recv_header, send, Hello};
+use crate::proto::{read_bundle, recv_header, Hello};
 use crate::trace::{now, Trace};
 
 enum Msg {
@@ -77,7 +77,7 @@ pub struct Config {
     pub trace: Option<String>,
 }
 
-type Out = BTreeMap<usize, Writer>;
+type Out = BTreeMap<usize, Sender>;
 
 /// Assign m to `node` and explicitly refuse the other candidates.
 fn assign(
@@ -90,17 +90,13 @@ fn assign(
 ) -> Result<()> {
     owner.insert(m.to_string(), node);
     log(json!({"ev": "assign", "m": m, "node": node, "refused": losers}));
-    send(
-        out.get_mut(&node).unwrap(),
-        &json!({"op": "build", "m": m}),
-        None,
-    )?;
+    out.get_mut(&node)
+        .unwrap()
+        .send(&json!({"op": "build", "m": m}), None)?;
     for &l in losers {
-        send(
-            out.get_mut(&l).unwrap(),
-            &json!({"op": "refuse", "m": m}),
-            None,
-        )?;
+        out.get_mut(&l)
+            .unwrap()
+            .send(&json!({"op": "refuse", "m": m}), None)?;
     }
     Ok(())
 }
@@ -145,7 +141,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let mut out: Out = BTreeMap::new();
     let last = cfg.workers + 1;
     while out.len() < cfg.workers {
-        let (node, r, w) = accept(&listener, 1, &cfg.hello, &mut |node| {
+        let peer = accept(&listener, 1, &cfg.hello, &mut |node| {
             if !(2..=last).contains(&node) {
                 bail!("worker index {node} outside 2..={last}");
             }
@@ -154,7 +150,9 @@ pub fn run(cfg: Config) -> Result<()> {
             }
             Ok(())
         })?;
-        out.insert(node, w);
+        let node = peer.node();
+        let (r, sender) = peer.split();
+        out.insert(node, sender);
         let tx = tx.clone();
         std::thread::spawn(move || reader(node, r, tx));
     }
@@ -229,11 +227,9 @@ pub fn run(cfg: Config) -> Result<()> {
                 if owner.contains_key(&m) {
                     // already assigned to someone else
                     log(json!({"ev": "refuse", "m": m, "node": node}));
-                    send(
-                        out.get_mut(&node).unwrap(),
-                        &json!({"op": "refuse", "m": m}),
-                        None,
-                    )?;
+                    out.get_mut(&node)
+                        .unwrap()
+                        .send(&json!({"op": "refuse", "m": m}), None)?;
                     continue;
                 }
                 match cfg.policy {
@@ -290,24 +286,21 @@ pub fn run(cfg: Config) -> Result<()> {
                 // (theory/protocol.md: nodes on one disk share the bundle without a transfer)
                 let all: Vec<usize> = out.keys().copied().collect();
                 let (reps, ready) = cfg.supers.targets(node, &all);
-                for n in reps {
-                    let w = out
-                        .get_mut(&n)
-                        .ok_or_else(|| anyhow::anyhow!("supernode target {n} is not connected"))?;
-                    let s0 = crate::trace::now();
-                    send(w, &json!({"op": "bundle", "m": m}), Some(&bundle))?;
+                for (n, t0, t1) in broadcast(
+                    &mut out,
+                    &reps,
+                    &json!({"op": "bundle", "m": m}),
+                    Some(&bundle),
+                )? {
                     trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": bundle.len(),
-                                       "t0": s0, "t1": crate::trace::now()}));
+                                       "t0": t0, "t1": t1}));
                     log(json!({"ev": "push", "m": m, "node": n, "bytes": bundle.len()}));
                 }
-                for n in ready {
-                    let w = out.get_mut(&n).ok_or_else(|| {
-                        anyhow::anyhow!("supernode companion {n} is not connected")
-                    })?;
-                    let s0 = crate::trace::now();
-                    send(w, &json!({"op": "ready", "m": m}), None)?;
+                for (n, t0, t1) in
+                    broadcast(&mut out, &ready, &json!({"op": "ready", "m": m}), None)?
+                {
                     trace.write(json!({"ev": "send", "m": m, "to": n, "bytes": 0,
-                                       "t0": s0, "t1": crate::trace::now()}));
+                                       "t0": t0, "t1": t1}));
                     log(json!({"ev": "ready", "m": m, "node": n}));
                 }
             }
@@ -315,7 +308,7 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     };
     for w in out.values_mut() {
-        let _ = send(w, &json!({"op": "finish", "ok": result.is_ok()}), None);
+        let _ = w.send(&json!({"op": "finish", "ok": result.is_ok()}), None);
     }
     log(json!({"ev": "finish", "ok": result.is_ok(), "built": built}));
     trace.write(json!({"ev": "finish", "ok": result.is_ok()}));

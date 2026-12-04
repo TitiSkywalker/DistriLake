@@ -38,11 +38,12 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::common::{accept, arrived, dial, Reader, Writer};
+use crate::comm::{accept, broadcast, dial, Reader, Sender};
+use crate::common::arrived;
 use crate::config::Supernodes;
 use crate::dag::Dag;
-use crate::proto::{bundle, read_bundle, recv_header, send, unbundle, Hello};
-use crate::trace::{now, Trace};
+use crate::proto::{bundle, read_bundle, recv_header, unbundle, Hello};
+use crate::trace::Trace;
 use crate::workspace::Workspace;
 
 pub struct Config {
@@ -104,22 +105,24 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         bail!("n must be at least 1");
     }
     let (tx, rx) = mpsc::channel::<Msg>();
-    let mut out: BTreeMap<usize, Writer> = BTreeMap::new();
+    let mut out: BTreeMap<usize, Sender> = BTreeMap::new();
 
     // full mesh: listen for higher indices, dial lower ones; both sides check the hello
     let listener = TcpListener::bind(&cfg.peers[me - 1])
         .with_context(|| format!("bind {}", cfg.peers[me - 1]))?;
     for j in 1..me {
-        let (got, r, w) = dial(&cfg.peers[j - 1], me, &cfg.hello)?;
+        let peer = dial(&cfg.peers[j - 1], me, &cfg.hello)?;
+        let got = peer.node();
         if got != j {
             bail!("{} answered as node {got}, expected {j}", cfg.peers[j - 1]);
         }
+        let (r, sender) = peer.split();
         let tx = tx.clone();
         std::thread::spawn(move || reader(j, r, tx));
-        out.insert(j, w);
+        out.insert(j, sender);
     }
     while out.len() < n_peers - 1 {
-        let (j, r, w) = accept(&listener, me, &cfg.hello, &mut |j| {
+        let peer = accept(&listener, me, &cfg.hello, &mut |j| {
             if j <= me || j > n_peers {
                 bail!("node {j} must dial lower indices only (this is {me} of {n_peers})");
             }
@@ -128,7 +131,12 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             }
             Ok(())
         })?;
-        out.insert(j, w);
+        let (j, r, sender) = {
+            let j = peer.node();
+            let (r, sender) = peer.split();
+            (j, r, sender)
+        };
+        out.insert(j, sender);
         let tx = tx.clone();
         std::thread::spawn(move || reader(j, r, tx));
     }
@@ -196,12 +204,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             running.values().sum::<u64>()
         };
     }
-    macro_rules! broadcast {
-        ($h:expr, $b:expr) => {
-            for w in out.values_mut() {
-                send(w, &$h, $b)?;
-            }
-        };
+    macro_rules! send_all {
+        ($h:expr, $b:expr) => {{
+            let targets: Vec<usize> = out.keys().copied().collect();
+            broadcast(&mut out, &targets, &$h, $b)?;
+        }};
     }
 
     loop {
@@ -222,7 +229,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 continue;
             }
             let wl = workload!();
-            broadcast!(
+            send_all!(
                 json!({"op": "vote", "m": m, "round": a, "workload": wl}),
                 None
             );
@@ -258,7 +265,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
 
         // 2. done?
         if have.len() == total && !announced {
-            broadcast!(json!({"op": "complete"}), None);
+            send_all!(json!({"op": "complete"}), None);
             announced = true;
             log(json!({"ev": "complete", "have": have.len()}));
         }
@@ -306,7 +313,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     } else {
                         None
                     };
-                    broadcast!(
+                    send_all!(
                         json!({"op": "vote", "m": m, "round": round, "workload": mine}),
                         None
                     );
@@ -363,23 +370,17 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 // a disk with the builder or with that supernode's representative
                 let all: Vec<usize> = (1..=n_peers).collect();
                 let (reps, ready) = cfg.supers.targets(me, &all);
-                for &to in &reps {
-                    let w = out
-                        .get_mut(&to)
-                        .ok_or_else(|| anyhow::anyhow!("peer {to} is not connected"))?;
-                    let s0 = now();
-                    send(w, &json!({"op": "bundle", "m": m}), Some(&b))?;
+                for (to, t0, t1) in
+                    broadcast(&mut out, &reps, &json!({"op": "bundle", "m": m}), Some(&b))?
+                {
                     trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": b.len(),
-                                       "t0": s0, "t1": now()}));
+                                       "t0": t0, "t1": t1}));
                 }
-                for &to in &ready {
-                    let w = out
-                        .get_mut(&to)
-                        .ok_or_else(|| anyhow::anyhow!("peer {to} is not connected"))?;
-                    let s0 = now();
-                    send(w, &json!({"op": "ready", "m": m}), None)?;
+                for (to, t0, t1) in
+                    broadcast(&mut out, &ready, &json!({"op": "ready", "m": m}), None)?
+                {
                     trace.write(json!({"ev": "send", "m": m, "to": to, "bytes": 0,
-                                       "t0": s0, "t1": now()}));
+                                       "t0": t0, "t1": t1}));
                 }
                 log(
                     json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": reps.len(),
