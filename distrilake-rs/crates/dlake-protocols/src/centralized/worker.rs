@@ -172,7 +172,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 w.send(&done, Some(&b))?;
                 slots.running.remove(&m);
                 if c.rc == 0 {
-                    queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                    queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
                     request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
                 }
             }
@@ -184,7 +184,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "bytes": b.len()}));
                 trace.write(json!({"ev": "recv", "m": m, "from": 1, "bytes": b.len()}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
                 request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
             }
             Msg::Ready(m) => {
@@ -202,7 +202,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 }
                 log(json!({"ev": "ready", "m": m}));
                 trace.write(json!({"ev": "recv", "m": m, "from": 1, "bytes": 0, "shared": true}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
                 request_more(&mut slots, &mut queue, &have, weighted, &mut w, &mut log)?;
             }
             Msg::Finish(ok) => {

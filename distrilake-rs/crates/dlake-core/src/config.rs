@@ -20,8 +20,9 @@
 //! lean = "/path/to/lean"            # default: $LEAN, else `lean` on PATH
 //! ```
 //!
-//! A key not used by the node's protocol is an error, so a config written for another
-//! protocol cannot be started silently in the wrong role.
+//! An unknown key is an error. Role-specific keys are checked where they matter
+//! (`worker_addr` only for v4; `manager_addr` and `listen` only for v1-v3); a key the
+//! protocol does not use (`t` on v1/v2, `listen` on a worker) is accepted and ignored.
 
 use std::path::{Path, PathBuf};
 

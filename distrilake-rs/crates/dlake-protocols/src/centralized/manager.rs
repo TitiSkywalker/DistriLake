@@ -262,10 +262,6 @@ pub fn run(cfg: Config) -> Result<()> {
                 bundle,
                 up,
             }) => {
-                trace.write(
-                    json!({"ev": "upload", "m": m, "node": node, "bytes": bundle.len(),
-                                   "t0": up.0, "t1": up.1}),
-                );
                 log(
                     json!({"ev": "done", "m": m, "node": node, "rc": rc, "bytes": bundle.len(),
                            "seconds": seconds}),
@@ -277,6 +273,12 @@ pub fn run(cfg: Config) -> Result<()> {
                         owner.get(&m)
                     ));
                 }
+                // Only after the sender is validated: an unowned `done` must not be able to
+                // inject an upload record into the trace.
+                trace.write(
+                    json!({"ev": "upload", "m": m, "node": node, "bytes": bundle.len(),
+                                   "t0": up.0, "t1": up.1}),
+                );
                 if rc != 0 {
                     break Err(anyhow!("{m} failed on node {node} (rc {rc}):\n{output}"));
                 }

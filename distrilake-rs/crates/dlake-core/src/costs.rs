@@ -335,7 +335,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
             next_line = done + 500;
             progress_line(&progress, done, total);
         }
-        ready.extend(arrived(&m, dag, &mut have, &mut missing));
+        ready.extend(arrived(&m, dag, &mut have, &mut missing)?);
     }
     progress.finish();
     ensure!(

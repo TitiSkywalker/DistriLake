@@ -416,7 +416,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": reps.len(),
                            "ready": ready.len()}),
                 );
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
             }
             Msg::Bundle { from, m, b } => {
                 if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
@@ -436,7 +436,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
                 trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": b.len()}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
             }
             Msg::Ready { from, m } => {
                 if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
@@ -463,7 +463,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 log(json!({"ev": "ready", "m": m, "from": from}));
                 trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": 0,
                                    "shared": true}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing));
+                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
             }
             Msg::Complete { from } => {
                 complete.insert(from);

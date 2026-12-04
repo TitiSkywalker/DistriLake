@@ -1,6 +1,6 @@
-//! The `.dlake` input file and `dlake profile` (theory/design.md).
+//! The `.dlake` input file and `distrilake profile` (theory/design.md).
 //!
-//! A `.dlake` file is what `dlake build` reads on every node: the project's DAG, w(v), and the
+//! A `.dlake` file is what `distrilake build` reads on every node: the project's DAG, w(v), and the
 //! fingerprint of the project those were made from. JSON:
 //!
 //!   {"version": 2,
@@ -9,7 +9,7 @@
 //!    "modules": {"A": ["A.B"], …},  the DAG: module -> its direct imports
 //!    "costs":   {"A": 123456, …}}   w(v), instructions
 //!
-//! `dlake check` recomputes the fingerprint and refuses a `.dlake` made from a different
+//! `distrilake check` recomputes the fingerprint and refuses a `.dlake` made from a different
 //! project, so a stale DAG or stale w(v) cannot silently reach a build.
 //!
 //! The project fingerprint is blake3; version 1 files were fingerprinted with FNV-1a. An old
@@ -114,19 +114,28 @@ impl Dlake {
                 src.display()
             );
         }
+        // the set, not its size: a missing cost would otherwise surface only on a worker
+        for m in &dag.modules {
+            ensure!(
+                costs.contains_key(m),
+                "{}: no cost for {m} (stale .dlake?)",
+                path.display()
+            );
+        }
+        let modules: BTreeSet<&str> = dag.modules.iter().map(String::as_str).collect();
+        for m in costs.keys() {
+            ensure!(
+                modules.contains(m.as_str()),
+                "{}: cost of {m}, which is not a module of the DAG",
+                path.display()
+            );
+        }
         let dl = Dlake {
             fingerprint,
             has_costs,
             deps,
             costs,
         };
-        ensure!(
-            dl.costs.len() == dag.modules.len(),
-            "{}: {} costs for {} modules",
-            path.display(),
-            dl.costs.len(),
-            dag.modules.len()
-        );
         Ok(dl)
     }
 }
@@ -226,7 +235,7 @@ pub fn journal(out: &Path) -> PathBuf {
     PathBuf::from(format!("{}.partial.jsonl", out.display()))
 }
 
-/// `dlake profile`: write the `.dlake` of `root`, from the sources' import headers plus either
+/// `distrilake profile`: write the `.dlake` of `root`, from the sources' import headers plus either
 /// measured w(v) (a full serial build under perf) or w(v) = 1.
 pub fn profile(cfg: Profile) -> Result<()> {
     let ws = Workspace::open(&cfg.root, &cfg.lean)?;
@@ -341,6 +350,79 @@ mod tests {
         std::fs::create_dir_all(dir.join(".lake/packages/m")).unwrap();
         std::fs::write(dir.join(".lake/packages/m/lake-manifest.json"), "{}").unwrap();
         assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project with modules `P` and `P.A`, and a saved `.dlake` carrying `costs`.
+    fn dlake_with_costs(tag: &str, costs: &[(&str, u64)]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dl-dlake-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = project(&dir);
+        let dag = Dag::from_sources(&ws.root, &ws.libs, None).unwrap();
+        let dl = Dlake {
+            fingerprint: fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(),
+            has_costs: true,
+            deps: dag
+                .deps
+                .iter()
+                .map(|(m, d)| (m.clone(), d.clone()))
+                .collect(),
+            costs: costs.iter().map(|(m, w)| ((*m).to_string(), *w)).collect(),
+        };
+        let path = dir.join("p.dlake");
+        dl.save(&path).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_cost_set_of_the_right_size_but_the_wrong_modules_is_refused() {
+        // one module missing, one not in the DAG: the size matches, the sets do not
+        let (dir, path) = dlake_with_costs("swap", &[("P", 10), ("P.B", 10)]);
+        let err = match Dlake::load(&path, &dir) {
+            Ok(_) => panic!("a swapped cost set must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("P.A"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_cost_is_refused() {
+        let (dir, path) = dlake_with_costs("missing", &[("P", 10)]);
+        let err = match Dlake::load(&path, &dir) {
+            Ok(_) => panic!("a missing cost must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("no cost for P.A"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_non_positive_cost_is_still_refused() {
+        let (dir, path) = dlake_with_costs("zero", &[("P", 0), ("P.A", 10)]);
+        let err = match Dlake::load(&path, &dir) {
+            Ok(_) => panic!("a zero cost must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("cost of P must be a positive integer"),
+            "{err}"
+        );
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_extra_cost_is_refused() {
+        let (dir, path) = dlake_with_costs("extra", &[("P", 10), ("P.A", 10), ("P.Z", 1)]);
+        let err = match Dlake::load(&path, &dir) {
+            Ok(_) => panic!("a cost for a module outside the DAG must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("P.Z"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

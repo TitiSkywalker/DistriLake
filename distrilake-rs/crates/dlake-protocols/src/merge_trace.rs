@@ -238,8 +238,7 @@ fn sort(all: &mut [Value]) {
         a["ts"]
             .as_f64()
             .unwrap_or(0.0)
-            .partial_cmp(&b["ts"].as_f64().unwrap_or(0.0))
-            .unwrap()
+            .total_cmp(&b["ts"].as_f64().unwrap_or(0.0))
     });
 }
 

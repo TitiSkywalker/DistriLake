@@ -151,7 +151,10 @@ impl Workspace {
             (Some(u), Some(k)) => Ok((c, u, k)),
             _ => bail!(
                 "perf stat gave no instruction counts for {module} \
-                 (hardware counters unavailable? check kernel.perf_event_paranoid):\n{text}"
+                 (hardware counters unavailable? check kernel.perf_event_paranoid):\n{}\
+                 perf/lean said:\n{}",
+                text,
+                String::from_utf8_lossy(&c.log)
             ),
         }
     }

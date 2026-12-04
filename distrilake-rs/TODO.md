@@ -6,12 +6,17 @@ move.
 
 ## Progress
 
-**Done:** 1.1, 1.2, 1.4, 1.5, 2.1, 2.2, 2.3, 2.5, 2.6, 2.7, 2.8. The progress-bar double-print
-under 1.7 is moot (indicatif replaced that code). Verified on the merged tree: `cargo test
---workspace` (33 core + 6 net + 8 protocols), `cargo clippy --workspace --all-targets`,
-`cargo fmt --check`, and `tests/e2e.sh`, `tests/dlake_e2e.sh`, `tests/supernode_e2e.sh` all pass.
+**Done:** all of section 1 (1.1-1.7; the progress-bar double-print is moot because indicatif
+replaced that code) and 2.1, 2.2, 2.3, 2.5, 2.6, 2.7, 2.8. Verified on the merged tree:
+`cargo test --workspace` (5 cli + 39 core + 6 net + 8 protocols), `cargo clippy --workspace
+--all-targets`, `cargo fmt --check`, and `tests/e2e.sh`, `tests/dlake_e2e.sh`,
+`tests/supernode_e2e.sh` all pass.
 
-**Open:** 1.3, 1.6, the rest of 1.7, 2.4, 2.9.
+**Open by choice:** 2.4 — implemented, reviewed, and withdrawn (see the note there): bincode
+takes away the op discriminator, so different protocols' messages decode into each other and the
+loud "unexpected op" check disappears, and bincode 1.3's decode-side limit is inert for slice
+input, so the documented allocation bound would be false. 2.9 stays optional: socket2, rayon,
+path-clean and backoff would each buy a few lines for a dependency and a behaviour change.
 
 Note the deliberate migration from 2.8: `dlake::VERSION` is now 2 and fingerprints are blake3
 (64 hex characters), so a `.dlake` written before this change is refused on purpose. Regenerate it
@@ -57,7 +62,7 @@ panic. The config path validates `t >= 0` (`config.rs:180`); the legacy CLI does
 Fix: validate after parsing (`ensure!(t.is_finite() && t >= 0.0, "--t must be a non-negative
 number")`).
 
-### 1.3 `.dlake` validates the number of costs, not the set (medium)
+### 1.3 `.dlake` validates the number of costs, not the set (medium) — done
 
 `dlake.rs:116-122`:
 
@@ -89,7 +94,7 @@ does compare it. The build hello already gates the run, so this is asymmetry rat
 hole — but the trace all-reduce should not be the one link that accepts a node with a different
 partition.
 
-### 1.6 README describes an older CLI (low)
+### 1.6 README describes an older CLI (low) — done
 
 `README.md` documents `distrilake dag|costs|manager|worker|peer|trace` only. It does not mention
 `dlake profile|check|build`, the `.dlake` file, `supernode`, `save_trace`, or the shared-disk
@@ -97,7 +102,7 @@ transfer rule that `config.rs` and `protocol4.rs` already implement (and that `t
 now documents). The module docs also say `dlake …` while the binary is `distrilake`. One name and
 one doc.
 
-### 1.7 Small ones
+### 1.7 Small ones — done
 
 * `common.rs:22` — `missing.get_mut(k).unwrap()`: correct only because every caller builds
   `missing` over `dag.deps`; make the invariant explicit (`with_context`) or take a map that cannot
@@ -186,7 +191,7 @@ omits `workload` and the vote that keeps `null`. The trace exchange now also che
 fingerprint (1.5). The hello stays a `Value`, because its check reports field-by-field mismatches,
 and trace records stay `Vec<Value>` because they are deliberately unstructured.
 
-### 2.4 `bincode` (or `postcard`) — header and bundle payloads
+### 2.4 `bincode` (or `postcard`) — header and bundle payloads — rejected after review
 
 The frame layer (`proto.rs:34-54`, ~20 lines) should stay: the explicit length prefix is the DoS
 guard (`MAX_HEADER`/`MAX_BUNDLE`). What it carries need not be JSON.
@@ -201,6 +206,14 @@ guard (`MAX_HEADER`/`MAX_BUNDLE`). What it carries need not be JSON.
 
 Caveat: this changes the wire format. All nodes must run the same binary; the hello rejects a
 mismatch, but with a confusing message unless the version is bumped.
+
+**Rejected after implementation and review.** With bincode the message enums lose their `op`
+discriminator, and because the format is not self-describing, messages of different protocols
+decode into each other — `CentralMsg::Build` and `PeerMsg::Ready` have the same layout — so a
+mis-wired node that used to fail with "unexpected op" would silently misbehave. bincode 1.3's
+decode-side `with_limit` is also inert for slice input, so the documented allocation bound would
+be false. The JSON headers cost a few dozen bytes per message and stay debuggable; the manual
+bundle codec is ~50 tested lines, and the frame layer already carries the size caps.
 
 ### 2.5 `tempfile` — temp dirs and atomic writes — done
 
