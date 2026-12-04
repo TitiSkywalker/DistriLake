@@ -269,7 +269,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 );
                 log(
                     json!({"ev": "done", "m": m, "node": node, "rc": rc, "bytes": bundle.len(),
-                           "instr_u": header["instr_u"], "instr_k": header["instr_k"], "seconds": header["seconds"]}),
+                           "seconds": header["seconds"]}),
                 );
                 if owner.get(&m) != Some(&node) || done.contains(&m) {
                     break Err(anyhow!(

@@ -156,13 +156,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 let b = bundle(&ws.build, &c.files)?;
                 trace.write(
                     json!({"ev": "built", "m": m, "rc": c.rc, "seconds": c.seconds,
-                                   "instr_u": c.instr_u, "instr_k": c.instr_k, "bytes": b.len()}),
+                           "bytes": b.len()}),
                 );
-                log(
-                    json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(), "instr_u": c.instr_u,
-                           "instr_k": c.instr_k, "seconds": c.seconds}),
-                );
-                let header = json!({"op": "done", "m": m, "rc": c.rc, "instr_u": c.instr_u, "instr_k": c.instr_k,
+                log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(),
+                           "seconds": c.seconds}));
+                let header = json!({"op": "done", "m": m, "rc": c.rc,
                                     "seconds": c.seconds, "log": String::from_utf8_lossy(&c.log)});
                 send(&mut w, &header, Some(&b))?;
                 slots.running.remove(&m);

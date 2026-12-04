@@ -40,7 +40,7 @@ It checks the `.dlake` (one positive cost per module) and ships the same bytes t
 node, so the hello fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
 dependency packages are linked once per node, not copied per run.
 
-**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--measure] [--keep]`
+**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--keep]`
 (PROTOCOL 1–4; WORKERS is the number of workers, or of peers for v4):
 
 Each pod copies the staged project into its scratch space, writes its `config.toml`
@@ -71,7 +71,6 @@ real runs.
 ## Measurements
 
 Workers use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
-requests equal to limits gets exclusive cores 1–7. `kernel.perf_event_paranoid=-1` is
-persisted on all VMs, but the image does not ship `perf` — `measure = true` runs need a
-node-level `perf` or a separate measuring image. Bandwidth is not capped (`B` in
-protocol.md is unenforced).
+requests equal to limits gets exclusive cores 1–7. Build runs no longer record
+instructions, so the image needs no `perf`; only `dlake profile` does, on the machine
+that measures `w(v)`. Bandwidth is not capped (`B` in protocol.md is unenforced).

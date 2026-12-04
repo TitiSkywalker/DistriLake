@@ -5,9 +5,9 @@
 //! merges the files of one run into the event file the visualizers read (`viz/timeline.py`,
 //! `viz/video.py`), in the vocabulary of the earlier prototype:
 //!
-//!   {"ev":"run","protocol":P,"nodes":["n2",...],"slots":{"n2":8,...},"modules":M,"measure":B,"t":0}
+//!   {"ev":"run","protocol":P,"nodes":["n2",...],"slots":{"n2":8,...},"modules":M,"t":0}
 //!   {"ev":"claim","m":v,"node":"n3","t":..}          compile of v starts on its builder
-//!   {"ev":"put","m":v,"node":"n3","bytes":..,"build_s":..,"instr_u":..,"instr_k":..,"rc":0,
+//!   {"ev":"put","m":v,"node":"n3","bytes":..,"build_s":..,"rc":0,
 //!    "t_up0":..,"t":..}                              b(v) leaves the builder (t_up0 .. t)
 //!   {"ev":"get","m":v,"node":"n2","bytes":..,"t":..,"t_end":..}
 //!                                                   b(v) sent to n2 (t) .. installed there (t_end)
@@ -16,12 +16,11 @@
 //! `t` is seconds since the earliest `run` record. Protocols 1-3: put = the upload to the
 //! manager as the manager received it, get = the manager's push. Protocol 4: there is no
 //! store; put = b(v) is ready on the builder, get = the builder's send to that peer. Without
-//! `--measure`, instr_u/instr_k are 0 and the run line says "measure": false.
 //!
 //! Per-node records (what each node writes):
 //!   run      {role: manager|worker|peer, protocol, node, n?, workers?, modules}
 //!   compile  {m}                                   builder: lean starts
-//!   built    {m, rc, seconds, instr_u, instr_k, bytes}   builder: lean finished, b(v) packed
+//!   built    {m, rc, seconds, bytes}               builder: lean finished, b(v) packed
 //!   upload   {m, node, bytes, t0, t1}               manager: done(v) header .. bundle read
 //!   send     {m, to, bytes, t0, t1}                 manager push / peer broadcast, per recipient
 //!   recv     {m, from, bytes}                       receiver: b(v) installed
@@ -164,7 +163,6 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
             r,
         );
     }
-    let measure = built.values().any(|r| r["instr_u"].is_u64());
 
     let mut lines: Vec<Value> = Vec::new();
     for (m, b) in &built {
@@ -188,8 +186,6 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         lines.push(json!({
             "ev": "put", "m": m, "node": node(who), "bytes": b["bytes"],
             "build_s": b["seconds"], "rc": b["rc"],
-            "instr_u": b["instr_u"].as_u64().unwrap_or(0),
-            "instr_k": b["instr_k"].as_u64().unwrap_or(0),
             "t_up0": rel(t_up0), "t": rel(t_up1),
         }));
     }
@@ -222,7 +218,7 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         "ev": "run", "protocol": protocol,
         "nodes": slots.keys().map(|&i| node(i)).collect::<Vec<_>>(),
         "slots": slots.iter().map(|(&i, &n)| (node(i), json!(n))).collect::<serde_json::Map<_, _>>(),
-        "modules": modules, "measure": measure, "t0_unix": origin, "t": 0.0,
+        "modules": modules, "t0_unix": origin, "t": 0.0,
     });
     writeln!(w, "{run}")?;
     for l in &lines {
@@ -282,7 +278,7 @@ mod tests {
             &[
                 json!({"ev": "run", "role": "worker", "protocol": 1, "n": 1, "modules": 1, "ts": 100.2, "by": 2}),
                 json!({"ev": "compile", "m": "A", "ts": 100.5, "by": 2}),
-                json!({"ev": "built", "m": "A", "rc": 0, "seconds": 0.4, "instr_u": 7, "instr_k": 3, "bytes": 10, "ts": 100.9, "by": 2}),
+                json!({"ev": "built", "m": "A", "rc": 0, "seconds": 0.4, "bytes": 10, "ts": 100.9, "by": 2}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 2}),
             ],
         );
@@ -312,14 +308,11 @@ mod tests {
         assert_eq!(ev[0]["ev"], "run");
         assert_eq!(ev[0]["protocol"], 1);
         assert_eq!(ev[0]["nodes"], json!(["n2", "n3"]));
-        assert_eq!(ev[0]["measure"], true);
         let claim = ev.iter().find(|e| e["ev"] == "claim").unwrap();
         let put = ev.iter().find(|e| e["ev"] == "put").unwrap();
         let get = ev.iter().find(|e| e["ev"] == "get").unwrap();
         assert_eq!(claim["node"], "n2");
         assert_eq!(claim["t"], 0.5); // 100.5 - 100.0
-        assert_eq!(put["instr_u"], 7);
-        assert_eq!(put["instr_k"], 3);
         assert_eq!(put["t"], 1.5); // the manager's bundle read, not the worker's clock
         assert_eq!(get["node"], "n3");
         assert_eq!(get["t"], 2.0); // the manager's send began

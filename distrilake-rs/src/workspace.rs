@@ -19,8 +19,8 @@ pub struct Workspace {
     pub root: PathBuf,
     pub lean: PathBuf,
     pub build: PathBuf,
-    /// run each compile under `perf stat` and record its instructions (`--measure`)
-    measure: bool,
+    /// where the project's sources live: <root>, or <root>/<srcDir> when lakefile.toml sets one
+    pub src_root: PathBuf,
     lean_path: String,
     /// `-D` options per library (lakefile.toml `leanOptions`)
     options: BTreeMap<String, Vec<String>>,
@@ -30,16 +30,12 @@ pub struct Workspace {
 pub struct Compiled {
     pub rc: i32,
     pub log: Vec<u8>,
-    /// end-to-end instructions of the `lean` process, all threads: w(v) = instr_u + instr_k.
-    /// None unless the workspace measures (scheduling takes w(v) from COSTS.json, not from here).
-    pub instr_u: Option<u64>,
-    pub instr_k: Option<u64>,
     pub seconds: f64,
     pub files: Vec<PathBuf>,
 }
 
 impl Workspace {
-    pub fn open(root: &Path, lean: &Path, measure: bool) -> Result<Workspace> {
+    pub fn open(root: &Path, lean: &Path) -> Result<Workspace> {
         let root = root
             .canonicalize()
             .with_context(|| format!("workspace {}", root.display()))?;
@@ -56,12 +52,12 @@ impl Workspace {
             }
         }
         paths.push(build.join("lib/lean").to_string_lossy().into_owned());
-        let (libs, options) = lakefile_libs(&root)?;
+        let ((libs, options), src_root) = lakefile_libs(&root)?;
         Ok(Workspace {
+            src_root,
             lean: lean.to_path_buf(),
             lean_path: paths.join(":"),
             build,
-            measure,
             options,
             libs,
             root,
@@ -80,7 +76,7 @@ impl Workspace {
     }
 
     pub fn source(&self, module: &str) -> PathBuf {
-        self.root.join(format!("{}.lean", Self::rel(module)))
+        self.src_root.join(format!("{}.lean", Self::rel(module)))
     }
 
     /// Is the module's olean here — built on this node, or written to a disk it shares?
@@ -91,8 +87,33 @@ impl Workspace {
             .is_file()
     }
 
-    /// Compile one module with `lean`; when measuring, under `perf stat` to count its instructions.
+    /// Compile one module with `lean`.
     pub fn compile(&self, module: &str) -> Result<Compiled> {
+        self.compile_with(module, None)
+    }
+
+    /// Compile one module under `perf stat`, for `dlake costs` only: returns the result and
+    /// the instruction counts (instructions:u, instructions:k) of that one run. Build runs
+    /// never measure; scheduling takes w(v) from the `.dlake`, not from here.
+    pub fn compile_measured(&self, module: &str) -> Result<(Compiled, u64, u64)> {
+        let perf = std::env::temp_dir().join(format!(
+            "dl-{}-{}.perf",
+            std::process::id(),
+            Self::rel(module).replace('/', "_")
+        ));
+        let c = self.compile_with(module, Some(&perf))?;
+        let text = std::fs::read_to_string(&perf).unwrap_or_default();
+        let _ = std::fs::remove_file(&perf);
+        match parse_perf(&text) {
+            (Some(u), Some(k)) => Ok((c, u, k)),
+            _ => bail!(
+                "perf stat gave no instruction counts for {module} \
+                 (hardware counters unavailable? check kernel.perf_event_paranoid):\n{text}"
+            ),
+        }
+    }
+
+    fn compile_with(&self, module: &str, perf: Option<&Path>) -> Result<Compiled> {
         let rel = Self::rel(module);
         let olean = self.build.join(format!("lib/lean/{rel}.olean"));
         let ilean = self.build.join(format!("lib/lean/{rel}.ilean"));
@@ -100,20 +121,16 @@ impl Workspace {
         for f in [&olean, &c] {
             std::fs::create_dir_all(f.parent().unwrap())?;
         }
-        let perf = std::env::temp_dir().join(format!(
-            "dl-{}-{}.perf",
-            std::process::id(),
-            rel.replace('/', "_")
-        ));
-        let mut cmd = if self.measure {
-            let mut c = Command::new("perf");
-            c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"])
-                .arg(&perf)
-                .arg("--");
-            c.arg(&self.lean);
-            c
-        } else {
-            Command::new(&self.lean)
+        let mut cmd = match perf {
+            Some(p) => {
+                let mut c = Command::new("perf");
+                c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"])
+                    .arg(p)
+                    .arg("--");
+                c.arg(&self.lean);
+                c
+            }
+            None => Command::new(&self.lean),
         };
         if let Some(lib) = self.lib_of(module) {
             for o in &self.options[lib] {
@@ -130,29 +147,10 @@ impl Workspace {
         cmd.env("LEAN_PATH", &self.lean_path)
             .current_dir(&self.root);
         let t = std::time::Instant::now();
-        let out = if self.measure {
-            cmd.output()
-                .context("running perf stat -- lean (is perf installed?)")?
-        } else {
-            cmd.output()
-                .with_context(|| format!("running {}", self.lean.display()))?
-        };
+        let out = cmd
+            .output()
+            .with_context(|| format!("running {}", self.lean.display()))?;
         let seconds = t.elapsed().as_secs_f64();
-        let (instr_u, instr_k) = if self.measure {
-            let text = std::fs::read_to_string(&perf).unwrap_or_default();
-            let _ = std::fs::remove_file(&perf);
-            let (u, k) = parse_perf(&text);
-            // a missing counter must not be logged as 0 instructions
-            match (u, k) {
-                (Some(u), Some(k)) => (Some(u), Some(k)),
-                _ => bail!(
-                    "--measure: perf stat gave no instruction counts for {module} \
-                     (hardware counters unavailable? check kernel.perf_event_paranoid):\n{text}"
-                ),
-            }
-        } else {
-            (None, None)
-        };
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
@@ -169,8 +167,6 @@ impl Workspace {
         Ok(Compiled {
             rc,
             log,
-            instr_u,
-            instr_k,
             seconds,
             files,
         })
@@ -196,7 +192,24 @@ pub fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
 }
 
 /// Library names and their `leanOptions`, per library. (as `name=value` for `-D`) from lakefile.toml.
-fn lakefile_libs(root: &Path) -> Result<LibOptions> {
+/// Flatten one `leanOptions` entry to `(dotted key, value)` pairs, as Lake does.
+fn flatten_option(prefix: &str, v: &toml::Value, out: &mut Vec<(String, String)>) -> Result<()> {
+    match v {
+        toml::Value::Table(t) => {
+            for (k, inner) in t {
+                flatten_option(&format!("{prefix}.{k}"), inner, out)?;
+            }
+        }
+        toml::Value::Boolean(b) => out.push((prefix.to_string(), b.to_string())),
+        toml::Value::Integer(i) => out.push((prefix.to_string(), i.to_string())),
+        toml::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        other => bail!("unsupported leanOptions value {prefix} = {other}"),
+    }
+    Ok(())
+}
+
+/// Library names, their `-D` options, and the source root (`srcDir`, else the project root).
+fn lakefile_libs(root: &Path) -> Result<(LibOptions, PathBuf)> {
     let path = root.join("lakefile.toml");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("{} (only lakefile.toml is supported)", path.display()))?;
@@ -223,20 +236,21 @@ fn lakefile_libs(root: &Path) -> Result<LibOptions> {
         if let Some(t) = lib.get("leanOptions").and_then(|o| o.as_table()) {
             o.extend(t.clone());
         }
-        let mut flags = Vec::new();
-        for (k, val) in o {
-            let s = match val {
-                toml::Value::Boolean(b) => b.to_string(),
-                toml::Value::Integer(i) => i.to_string(),
-                toml::Value::String(s) => s,
-                other => bail!("unsupported leanOptions value {k} = {other}"),
-            };
-            flags.push(format!("{k}={s}"));
+        // Lake flattens a nested table to dotted keys: [leanOptions] pp.unicode.fun = true
+        // becomes -Dpp.unicode.fun=true
+        let mut flat = Vec::new();
+        for (k, val) in &o {
+            flatten_option(k, val, &mut flat)?;
         }
+        let flags: Vec<String> = flat.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
         opts.insert(name.clone(), flags);
         libs.push(name);
     }
-    Ok((libs, opts))
+    let src_root = match v.get("srcDir").and_then(|d| d.as_str()) {
+        Some(d) => root.join(d),
+        None => root.to_path_buf(),
+    };
+    Ok(((libs, opts), src_root))
 }
 
 #[cfg(test)]
@@ -250,5 +264,27 @@ mod tests {
         let unsupported = "<not supported>,,instructions:u,0,100.00,,\n<not supported>,,instructions:k,0,100.00,,\n";
         assert_eq!(parse_perf(unsupported), (None, None));
         assert_eq!(parse_perf(""), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::flatten_option;
+
+    #[test]
+    fn nested_options_flatten_like_lake() {
+        let v: toml::Value =
+            toml::from_str("pp.unicode.fun = true\nmaxHeartbeats = 4000000\nname.x = \"y\"")
+                .unwrap();
+        let mut out = Vec::new();
+        for (k, val) in v.as_table().unwrap() {
+            flatten_option(k, val, &mut out).unwrap();
+        }
+        let mut flags: Vec<String> = out.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        flags.sort();
+        assert_eq!(
+            flags,
+            vec!["maxHeartbeats=4000000", "name.x=y", "pp.unicode.fun=true"]
+        );
     }
 }

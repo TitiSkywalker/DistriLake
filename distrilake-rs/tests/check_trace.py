@@ -34,8 +34,6 @@ for m, p in puts.items():
     assert p["build_s"] > 0, f"{m}: build_s {p['build_s']}"
     assert p["bytes"] > 0, f"{m}: {p['bytes']} bytes"
     assert p["rc"] == 0, f"{m}: rc {p['rc']}"
-    if run["measure"]:
-        assert p["instr_u"] + p["instr_k"] > 0, f"{m}: measured run without instruction counts"
 
 pairs = Counter((g["m"], g["node"]) for g in gets)
 assert len(pairs) == len(gets), "a transfer is logged twice"
@@ -53,4 +51,4 @@ ts = [e["t"] for e in ev]
 assert ts == sorted(ts), "the trace is not sorted by time"
 assert any(e["ev"] == "finish" for e in ev), "no finish record"
 print(f"trace {path}: {nmods} modules, {len(gets)} transfers, run sorted over {workers} nodes, "
-      f"protocol {protocol}, measure {run['measure']}")
+      f"protocol {protocol}")

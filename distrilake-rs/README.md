@@ -15,12 +15,12 @@ distrilake manager --protocol P --root DIR --dag DAG.json --costs COSTS.json --w
                    [--listen ADDR] [--t SECONDS (default 0.1)] [--events E.jsonl] [--token T]
                    [--trace FILE]
 distrilake worker  --protocol P --root DIR --dag DAG.json --costs COSTS.json --node I --manager ADDR
-                   [--n JOBS (default 8)] [--lean PATH] [--events E.jsonl] [--measure] [--token T]
+                   [--n JOBS (default 8)] [--lean PATH] [--events E.jsonl] [--token T]
                    [--trace FILE]
 
 # protocol 4: N workers, no manager (indices 1..N)
 distrilake peer --root DIR --dag DAG.json --costs COSTS.json --node I --peers ADDR1,...,ADDRN
-                [--n JOBS] [--lean PATH] [--events E.jsonl] [--measure] [--token T] [--trace FILE]
+                [--n JOBS] [--lean PATH] [--events E.jsonl] [--token T] [--trace FILE]
 
 # traces -> the visualizers' input (every node's trace of one run, then render)
 distrilake trace RUN.jsonl MANAGER_TRACE WORKER_TRACE...   # protocols 1-3
@@ -60,9 +60,8 @@ distrilake trace RUN.jsonl PEER_TRACE...                   # protocol 4
 * A module is ready on a worker once it holds `b(u)` for every import `u`; ready modules wait
   in a FIFO. A worker builds a granted module at once (`lean`) and returns or broadcasts `b(v)`.
 * `COSTS.json` maps every module to `w(v)` (instructions), e.g. from an earlier build.
-* With `--measure` (worker, peer), every build records its end-to-end instructions (`perf stat`,
-  user + kernel, all threads); missing counters are an error. Off by default: the events then
-  log `instr_u`/`instr_k` as null and `perf` is not needed (e.g. in containers).
+* Build runs do not measure instructions: the events and the trace carry times and sizes only.
+  `perf` is used only by `distrilake costs`, which produces the `w(v)` a `.dlake` carries.
 
 **Choices the doc leaves open** (marked in the code):
 * protocol 3: ties go to the smaller node index (as in protocol 4); the manager decides before
@@ -115,8 +114,8 @@ python viz/video.py RUN.jsonl run.mp4 [--speed 10] [--fps 30]
 ```
 
 The scripts need `matplotlib`, `numpy`, `Pillow` and `imageio-ffmpeg` (on this machine:
-`/data/liguchan/miniconda/envs/normal/bin/python`). Without `--measure` on the nodes the trace
-has no instruction counts and only the time axis can be drawn.
+`/data/liguchan/miniconda/envs/normal/bin/python`). The trace has no instruction counts,
+so only the time axis can be drawn.
 
 **Tests:** `cargo test` (bundle format and malformed bundles/frames, the hello check, DAG
 loading, import header parsing) and `tests/e2e.sh` (real `lean`, one host). Every protocol runs on `tests/fixture` (7 modules) and protocols 2–4 also on `tests/wide` (18

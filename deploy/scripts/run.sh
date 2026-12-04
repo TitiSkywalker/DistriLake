@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run step 2: start a staged run on the cluster, wait for it, collect the traces, clean up.
-#   usage: run.sh RUN PROTOCOL WORKERS [--n JOBS] [--t SECONDS] [--measure] [--keep]
+#   usage: run.sh RUN PROTOCOL WORKERS [--n JOBS] [--t SECONDS] [--keep]
 # RUN must already be staged on every node (stage.sh). Protocols v1-v4: v1-v3 start a manager
 # plus WORKERS workers (run.yaml), v4 starts WORKERS peers (run-v4.yaml).
 # Results land in results/k8s/<RUN>/; --keep leaves the pods for inspection.
@@ -11,24 +11,21 @@ lx() { sg lxd -c "lxc $*"; }
 
 export RUN=$1 PROTOCOL=$2 WORKERS=$3; shift 3
 export IMAGE=${IMAGE:-10.209.224.63:5000/distrilake:dev} CPU=${CPU:-6} MEMORY=${MEMORY:-24Gi}
-N_SET="" T="" MEASURE="" KEEP=0
+N_SET="" T="" KEEP=0
 while [ $# -gt 0 ]; do
   case $1 in
     --n) N_SET=$2; shift 2 ;;
     --t) T=$2; shift 2 ;;
-    --measure) MEASURE="measure = true"; shift ;;
     --keep) KEEP=1; shift ;;
     *) echo "unknown option $1"; exit 1 ;;
   esac
 done
 [[ $RUN =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || { echo "RUN must be lowercase letters, digits, '-'"; exit 1; }
 [[ $PROTOCOL =~ ^[1234]$ ]] || { echo "PROTOCOL must be 1, 2, 3 or 4"; exit 1; }
-export T MEASURE
+export T
 # config keys, one per line, by protocol (theory/design.md)
 MANAGER_KEYS=""; [ "$PROTOCOL" = 3 ] && MANAGER_KEYS="t = ${T:-0.1}"
 WORKER_KEYS=""; [ "$PROTOCOL" != 1 ] && WORKER_KEYS="n = ${N_SET:-8}"
-[ -n "$MEASURE" ] && WORKER_KEYS="$WORKER_KEYS
-$MEASURE"
 export MANAGER_KEYS WORKER_KEYS
 
 # fill in only our variables; shell expressions like $((JOB_COMPLETION_INDEX + 2)) stay as they are

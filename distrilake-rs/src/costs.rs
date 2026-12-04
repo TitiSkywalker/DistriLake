@@ -95,7 +95,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         .filter(|(_, k)| **k == 0)
         .map(|(m, _)| m.to_string())
         .collect();
-    let (tx, rx) = mpsc::channel::<(String, f64, Result<Compiled>)>();
+    let (tx, rx) = mpsc::channel::<(String, f64, Result<(Compiled, u64, u64)>)>();
     let mut costs: BTreeMap<String, u64> = BTreeMap::new();
     let mut running = 0;
     loop {
@@ -104,7 +104,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
             let (ws, tx) = (ws.clone(), tx.clone());
             let start = t0.elapsed().as_secs_f64();
             std::thread::spawn(move || {
-                let c = ws.compile(&m);
+                let c = ws.compile_measured(&m);
                 let _ = tx.send((m, start, c));
             });
             running += 1;
@@ -114,8 +114,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         }
         let (m, start, c) = rx.recv().context("compile thread lost")?;
         running -= 1;
-        let c = c.with_context(|| format!("compiling {m}"))?;
-        let (u, k) = (c.instr_u.unwrap_or(0), c.instr_k.unwrap_or(0));
+        let (c, u, k) = c.with_context(|| format!("compiling {m}"))?;
         if let Some(ev) = events.as_mut() {
             let _ = writeln!(
                 ev,

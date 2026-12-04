@@ -151,7 +151,7 @@ impl Fnv {
 /// node: the project's own sources, its build description, and the dependency packages
 /// (each package's manifest and toolchain, which pin what the package is). Paths are
 /// relative, so the same project fingerprint holds in a copy at a different absolute path.
-pub fn fingerprint(root: &Path, libs: &[String]) -> Result<String> {
+pub fn fingerprint(root: &Path, src_root: &Path, libs: &[String]) -> Result<String> {
     let mut h = Fnv::new();
     h.field("libs", libs.join(",").as_bytes());
     for name in ["lean-toolchain", "lakefile.toml", "lake-manifest.json"] {
@@ -162,14 +162,16 @@ pub fn fingerprint(root: &Path, libs: &[String]) -> Result<String> {
     }
     // the project's own Lean sources
     let mut srcs: Vec<PathBuf> = Vec::new();
-    walk(root, &mut |p| {
+    walk(src_root, &mut |p| {
         if p.extension().is_some_and(|e| e == "lean") {
             srcs.push(p.to_path_buf());
         }
     })?;
     srcs.sort();
     for p in &srcs {
-        let rel = p.strip_prefix(root).context("source outside the project")?;
+        let rel = p
+            .strip_prefix(src_root)
+            .context("source outside the project")?;
         h.field(&rel.to_string_lossy(), &std::fs::read(p)?);
     }
     // the dependency packages, by manifest (13 GB of oleans are identified by what produced them)
@@ -221,9 +223,9 @@ pub struct Profile {
 /// `dlake profile`: write the `.dlake` of `root`, from the sources' import headers plus either
 /// measured w(v) (a full serial build under perf) or w(v) = 1.
 pub fn profile(cfg: Profile) -> Result<()> {
-    let ws = Workspace::open(&cfg.root, &cfg.lean, cfg.costs)?;
-    let dag = Dag::from_sources(Path::new(&ws.root), &ws.libs)?;
-    let fp = fingerprint(Path::new(&ws.root), &ws.libs)?;
+    let ws = Workspace::open(&cfg.root, &cfg.lean)?;
+    let dag = Dag::from_sources(Path::new(&ws.src_root), &ws.libs)?;
+    let fp = fingerprint(Path::new(&ws.root), Path::new(&ws.src_root), &ws.libs)?;
     let costs = if cfg.costs {
         costs::run(
             ws,
@@ -293,7 +295,7 @@ mod tests {
         std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.34.0-rc2\n").unwrap();
         std::fs::write(dir.join("P.lean"), "import P.A\n").unwrap();
         std::fs::write(dir.join("P/A.lean"), "theorem a : True := trivial\n").unwrap();
-        Workspace::open(dir, Path::new("lean"), false).unwrap()
+        Workspace::open(dir, Path::new("lean")).unwrap()
     }
 
     #[test]
@@ -302,7 +304,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ws = project(&dir);
         let dag = Dag::from_sources(&ws.root, &ws.libs).unwrap();
-        let fp = fingerprint(&ws.root, &ws.libs).unwrap();
+        let fp = fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap();
         let mut costs = BTreeMap::new();
         for m in &dag.modules {
             costs.insert(m.clone(), 10);
@@ -325,11 +327,11 @@ mod tests {
 
         // a changed source changes the fingerprint (the .dlake is stale)
         std::fs::write(dir.join("P/A.lean"), "theorem a : True := trivial \n").unwrap();
-        assert_ne!(fingerprint(&ws.root, &ws.libs).unwrap(), fp);
+        assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
         // a changed package manifest does too
         std::fs::create_dir_all(dir.join(".lake/packages/m")).unwrap();
         std::fs::write(dir.join(".lake/packages/m/lake-manifest.json"), "{}").unwrap();
-        assert_ne!(fingerprint(&ws.root, &ws.libs).unwrap(), fp);
+        assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

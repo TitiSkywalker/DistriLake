@@ -14,7 +14,7 @@
 //!                      [--listen ADDR] [--t SECONDS] [--events E.jsonl] [--token T]
 //!   distrilake worker  --protocol P --root DIR --dag DAG.json --costs W.json --node I
 //!                      --manager ADDR [--n JOBS] [--lean PATH] [--events E.jsonl]
-//!                      [--measure] [--token T]
+//!                      [--token T]
 //!     P = 1: single FCFS (n = 1)
 //!     P = 2: multiple FCFS (--n, default 8)
 //!     P = 3: weighted scheduling (--n, manager --t, default 0.1 s)
@@ -23,7 +23,7 @@
 //! Protocol 4 (N workers, no manager):
 //!   distrilake peer --root DIR --dag DAG.json --costs W.json --node I
 //!                   --peers ADDR1,ADDR2,... [--n JOBS] [--lean PATH] [--events E.jsonl]
-//!                   [--measure] [--token T]
+//!                   [--token T]
 //!   I is 1..N; --peers lists every worker's address in index order (own entry = listen address).
 //!
 //! DAG.json maps each module of the project's own libraries to its imports:
@@ -43,9 +43,6 @@
 //! optional shared secret: it keeps stray or misconfigured processes out, sent in clear (it is
 //! not encryption), so nodes still belong on a trusted network.
 //!
-//! --measure (worker, peer): run each compile under `perf stat` and log its instructions
-//! (instr_u, instr_k) in the events; off by default, then they are null and `perf` is not needed.
-//! With --measure, a compile whose counters are unavailable is an error, never a silent 0.
 //! Every node needs the project sources at --root with its dependencies prebuilt under
 //! .lake/packages.
 
@@ -142,8 +139,8 @@ fn main() -> Result<()> {
 
     // distrilake dag: write DAG.json from the sources' import headers (see `distrilake dag --help`)
     if args.get(1).map(String::as_str) == Some("dag") {
-        let ws = workspace::Workspace::open(&root, &lean, false)?;
-        let d = dag::Dag::from_sources(Path::new(&ws.root), &ws.libs)?;
+        let ws = workspace::Workspace::open(&root, &lean)?;
+        let d = dag::Dag::from_sources(Path::new(&ws.src_root), &ws.libs)?;
         let json = serde_json::to_string_pretty(&d.to_json())?;
         match arg(&args, "--out") {
             Some(p) => eprintln!("{} modules written to {p}", d.modules.len()),
@@ -157,7 +154,7 @@ fn main() -> Result<()> {
 
     // distrilake costs: measure w(v) of every module of the DAG, write COSTS.json
     if args.get(1).map(String::as_str) == Some("costs") {
-        let ws = workspace::Workspace::open(&root, &lean, true)?;
+        let ws = workspace::Workspace::open(&root, &lean)?;
         let dag = dag::Dag::load(Path::new(&need(&args, "--dag")?), Path::new(&ws.root))?;
         let jobs = arg(&args, "--jobs")
             .map(|j| j.parse())
@@ -175,9 +172,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let ws = workspace::Workspace::open(&root, &lean, flag(&args, "--measure"))?;
+    let ws = workspace::Workspace::open(&root, &lean)?;
     let dag_path = need(&args, "--dag")?;
-    let dag = dag::Dag::load(Path::new(&dag_path), Path::new(&ws.root))?;
+    let dag = dag::Dag::load(Path::new(&dag_path), Path::new(&ws.src_root))?;
     let costs = load_costs(&need(&args, "--costs")?, &dag)?;
     let hello = Hello {
         dag: dag.fingerprint(),
@@ -321,9 +318,9 @@ struct Inputs {
 /// this node is about to build.
 fn inputs(cfg: &config::Config) -> Result<Inputs> {
     let lean = cfg.lean.clone().unwrap_or_else(default_lean);
-    let ws = workspace::Workspace::open(&cfg.project, &lean, cfg.measure)?;
+    let ws = workspace::Workspace::open(&cfg.project, &lean)?;
     let dl = dlake::Dlake::load(&cfg.dlake, &ws.root)?;
-    let now = dlake::fingerprint(&ws.root, &ws.libs)?;
+    let now = dlake::fingerprint(&ws.root, &ws.src_root, &ws.libs)?;
     if now != dl.fingerprint {
         let dag_mismatch = dl
             .dag()

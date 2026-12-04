@@ -16,7 +16,6 @@
 //! listen = "0.0.0.0:8765"           # v1-v3 manager: bind address (default 0.0.0.0:8765)
 //! n = 8                             # v2-v4: jobs per node (v1 is 1)
 //! t = 0.1                           # v3: scheduling window, seconds
-//! measure = false                   # run each compile under perf stat
 //! lean = "/path/to/lean"            # default: $LEAN, else `lean` on PATH
 //! ```
 //!
@@ -40,7 +39,6 @@ pub struct Config {
     pub listen: Option<String>,
     pub n: usize,
     pub t: f64,
-    pub measure: bool,
     pub lean: Option<PathBuf>,
     pub supernodes: Supernodes,
 }
@@ -68,7 +66,6 @@ impl Config {
             "listen",
             "n",
             "t",
-            "measure",
             "lean",
         ];
         for k in table.keys() {
@@ -157,7 +154,6 @@ impl Config {
                 .map(|x| x.as_float().context("number"))
                 .transpose()?
                 .unwrap_or(0.1),
-            measure: v.get("measure").and_then(|x| x.as_bool()).unwrap_or(false),
             lean: str_opt("lean").map(PathBuf::from),
             supernodes,
         };
