@@ -26,6 +26,10 @@ Usage:
   sim.py PROJECT.dlake --sweep 1,2,4,8,16    # makespan and speedup against N
   sim.py --selftest
 
+Supernodes: `--supernode '2-3,4-5'` (or `supernode` in the config) groups nodes that share a
+disk; a bundle then crosses the network once per other group, and its companions are only
+notified.
+
 Options:
   --i I            instructions per second of one core (default 6.45e9)
   --bandwidth B    bytes per second of one link (default 1e9; 0 = no network cost)
@@ -111,7 +115,7 @@ def load_sizes(path):
 class Sim:
     """Discrete-event run of one protocol. Every event is typed; ties break by module name."""
 
-    def __init__(self, g, protocol, workers, n, i, bandwidth, latency, t_window):
+    def __init__(self, g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None):
         assert protocol in (1, 2, 3, 4)
         self.g = g
         self.protocol = protocol
@@ -121,6 +125,8 @@ class Sim:
         self.B = bandwidth
         self.L = latency
         self.t_window = t_window
+        # supernodes: groups of nodes on one disk (None = every node alone)
+        self.groups = groups
         self.c = {m: g.w[m] / i for m in g.mods}
         # v1-v3: manager id 1, workers 2..N+1. v4: peers 1..N.
         self.ids = list(range(2, workers + 2)) if protocol <= 3 else list(range(1, workers + 1))
@@ -177,10 +183,9 @@ class Sim:
     def slots_used(self, v):
         return len(self.running[v]) + len(self.open[v])
 
-    def xfer(self, src, m, t):
+    def xfer(self, src, size, t):
         """Occupy src's link; return (send start, arrival)."""
-        b = self.g.sizes.get(m, 0.0)
-        dur = self.L + (b / self.B if self.B else 0.0)
+        dur = self.L + (size / self.B if self.B else 0.0)
         t0 = max(t, self.link_free[src])
         self.link_free[src] = t0 + dur
         return t0, t0 + dur
@@ -222,25 +227,49 @@ class Sim:
                 if self.missing[v][k] == 0:
                     self.push_ready(v, k, t)
 
+    def targets(self, builder):
+        """(representatives to send b(v) to, companions told it is on the shared disk)."""
+        if not self.groups:
+            return [d for d in self.ids if d != builder], []
+        mine = next((g for g in self.groups if builder in g), [builder])
+        reps, ready = [], []
+        for g in self.groups:
+            if g == mine:
+                continue
+            reps.append(g[0])
+            ready.extend(g[1:])
+        ready.extend(n for n in mine if n != builder)
+        return sorted(reps), sorted(ready)
+
     def upload(self, v, m, t):
-        t0, t1 = self.xfer(v, m, t)
+        t0, t1 = self.xfer(v, self.g.sizes.get(m, 0.0), t)
         self.push(t1, "push", v, m)
 
     def manager_push(self, v, m, t):
-        for dst in self.ids:
-            if dst == v:
-                continue
-            t0, t1 = self.xfer(1, m, t)
-            self.note(ev="get", m=m, node=f"n{dst}", bytes=int(self.g.sizes.get(m, 0)),
+        size = self.g.sizes.get(m, 0.0)
+        reps, ready = self.targets(v)
+        for dst in reps:
+            t0, t1 = self.xfer(1, size, t)
+            self.note(ev="get", m=m, node=f"n{dst}", bytes=int(size),
+                      t=round(t0, 6), t_end=round(t1, 6))
+            self.push(t1, "deliver", dst, m)
+        for dst in ready:                      # a notice, no bytes
+            t0, t1 = self.xfer(1, 0.0, t)
+            self.note(ev="get", m=m, node=f"n{dst}", bytes=0, shared=True,
                       t=round(t0, 6), t_end=round(t1, 6))
             self.push(t1, "deliver", dst, m)
 
     def broadcast(self, v, m, t):
-        for dst in self.ids:
-            if dst == v:
-                continue
-            t0, t1 = self.xfer(v, m, t)
-            self.note(ev="get", m=m, node=f"n{dst}", bytes=int(self.g.sizes.get(m, 0)),
+        size = self.g.sizes.get(m, 0.0)
+        reps, ready = self.targets(v)
+        for dst in reps:
+            t0, t1 = self.xfer(v, size, t)
+            self.note(ev="get", m=m, node=f"n{dst}", bytes=int(size),
+                      t=round(t0, 6), t_end=round(t1, 6))
+            self.push(t1, "deliver", dst, m)
+        for dst in ready:                      # a notice over the same link, no bytes
+            t0, t1 = self.xfer(v, 0.0, t)
+            self.note(ev="get", m=m, node=f"n{dst}", bytes=0, shared=True,
                       t=round(t0, 6), t_end=round(t1, 6))
             self.push(t1, "deliver", dst, m)
 
@@ -374,8 +403,8 @@ class Sim:
         return all(len(self.have[v]) == len(self.g.mods) for v in self.ids)
 
 
-def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window):
-    s = Sim(g, protocol, workers, n, i, bandwidth, latency, t_window)
+def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window, groups=None):
+    s = Sim(g, protocol, workers, n, i, bandwidth, latency, t_window, groups)
     makespan = s.run()
     W = g.work(i)
     CP = g.critical_path(i)
@@ -384,6 +413,7 @@ def simulate(g, protocol, workers, n, i, bandwidth, latency, t_window):
         "nodes": workers,
         "n": s.n,
         "modules": len(g.mods),
+        "supernodes": len(groups) if groups else 0,
         "work_s": W,
         "critical_path_s": CP,
         "parallelism": (W / CP) if CP else INF,
@@ -418,6 +448,13 @@ def selftest():
     # one worker: the whole work
     r = simulate(g, 1, 1, 1, 1.0, 0.0, 0.0, 0.1)
     assert abs(r["makespan_s"] - 4.0) < 1e-9, r["makespan_s"]
+    # supernodes: one transfer per other group, a notice to the companions
+    g2 = Graph({"a": [], "b": []}, {"a": 1, "b": 1})
+    s = Sim(g2, 2, 4, 1, 1.0, 0.0, 0.0, 0.1, groups=[[2, 3], [4, 5]])
+    assert s.targets(2) == ([4], [3, 5]), s.targets(2)
+    assert s.targets(4) == ([2], [3, 5]), s.targets(4)
+    r = simulate(g2, 2, 4, 1, 1.0, 0.0, 0.0, 0.1, groups=[[2, 3], [4, 5]])
+    assert abs(r["makespan_s"] - 1.0) < 1e-9, r["makespan_s"]
     # v4 with one peer and one slot does everything itself; with four slots, all at once
     r = simulate(g, 4, 1, 1, 1.0, 0.0, 0.0, 0.1)
     assert abs(r["makespan_s"] - 4.0) < 1e-9, r["makespan_s"]
@@ -445,7 +482,19 @@ def load_config(path):
     if proto == 4 and "worker_addr" in c:
         workers = len(c["worker_addr"])
     return {"protocol": proto, "lean_dag": c["lean_dag"], "n": c.get("n"),
-            "t": c.get("t"), "workers": workers}
+            "t": c.get("t"), "workers": workers, "supernode": c.get("supernode")}
+
+
+def parse_groups(groups, workers, protocol):
+    """Canonical supernode partition; it must cover every builder exactly once."""
+    first = 2 if protocol <= 3 else 1
+    ids = list(range(first, workers + first))
+    groups = sorted((sorted(int(x) for x in g) for g in groups), key=lambda g: g[0])
+    flat = [i for g in groups for i in g]
+    if sorted(flat) != ids:
+        sys.exit(f"supernode must list each builder {ids[0]}..{ids[-1]} exactly once "
+                 f"(got {sorted(flat)})")
+    return groups
 
 
 def main():
@@ -462,6 +511,8 @@ def main():
     ap.add_argument("--bandwidth", type=float, default=1e9, help="bytes/s per link; 0 = none")
     ap.add_argument("--latency", type=float, default=0.00025, help="seconds per message")
     ap.add_argument("--sizes", help="bundle sizes: JSON {module: bytes} or run events JSONL")
+    ap.add_argument("--supernode", help="shared-disk groups of node ids, e.g. '2-3,4-5'; "
+                    "default: every node alone")
     ap.add_argument("--sweep", help="comma separated worker counts, e.g. 1,2,4,8")
     ap.add_argument("--trace", help="write the last configuration's trace (merged format)")
     ap.add_argument("--json", action="store_true", help="one JSON line per configuration")
@@ -471,6 +522,7 @@ def main():
         return selftest()
 
     protocol, workers, n, tw = a.protocol, a.workers, a.n, a.t_window
+    groups = None
     if a.config:
         cfg = load_config(a.config)
         protocol = protocol or cfg["protocol"]
@@ -478,6 +530,7 @@ def main():
         n = n or cfg.get("n")
         tw = tw if tw is not None else cfg.get("t")
         a.dlake = a.dlake or cfg["lean_dag"]
+        groups = groups or cfg.get("supernode")
     if a.dlake:
         deps, costs, no_cost = load_dlake(a.dlake)
         if no_cost and (protocol or 1) >= 3:
@@ -495,10 +548,15 @@ def main():
     n = n or (1 if protocol == 1 else 8)
     tw = tw if tw is not None else 0.1
 
+    if a.supernode:
+        groups = [[int(x) for x in part.split("-")] for part in a.supernode.split(",") if part]
     counts = [int(x) for x in a.sweep.split(",")] if a.sweep else [workers]
+    if groups and len(counts) > 1:
+        sys.exit("--supernode needs a single node count: give --workers or one --sweep value")
+    groups = parse_groups(groups, workers, protocol) if groups else None
     rows = []
     for count in counts:
-        r = simulate(g, protocol, count, n, a.i, a.bandwidth, a.latency, tw)
+        r = simulate(g, protocol, count, n, a.i, a.bandwidth, a.latency, tw, groups)
         if a.trace and count == counts[-1]:
             with open(a.trace, "w") as f:
                 f.write(json.dumps({
