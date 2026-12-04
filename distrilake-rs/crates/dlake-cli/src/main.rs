@@ -46,21 +46,9 @@
 //! Every node needs the project sources at --root with its dependencies prebuilt under
 //! .lake/packages.
 
-mod centralized;
-mod comm;
-mod common;
-mod config;
-mod costs;
-mod dag;
-mod dlake;
-mod merge_trace;
-mod proto;
-mod protocol1;
-mod protocol2;
-mod protocol3;
-mod protocol4;
-mod trace;
-mod workspace;
+use dlake_core::{config, costs, dag, dlake, trace, workspace};
+use dlake_net::comm;
+use dlake_protocols::{centralized, merge_trace, protocol1, protocol2, protocol3, protocol4};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
@@ -69,7 +57,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::proto::Hello;
+use dlake_net::proto::Hello;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -141,7 +129,12 @@ fn main() -> Result<()> {
     // distrilake dag: write DAG.json from the sources' import headers (see `distrilake dag --help`)
     if args.get(1).map(String::as_str) == Some("dag") {
         let ws = workspace::Workspace::open(&root, &lean)?;
-        let d = dag::Dag::from_sources(Path::new(&ws.src_root), &ws.libs)?;
+        let scan = flag(&args, "--scan-imports");
+        let d = dag::Dag::from_sources(
+            Path::new(&ws.src_root),
+            &ws.libs,
+            if scan { None } else { Some(lean.as_path()) },
+        )?;
         let json = serde_json::to_string_pretty(&d.to_json())?;
         match arg(&args, "--out") {
             Some(p) => eprintln!("{} modules written to {p}", d.modules.len()),

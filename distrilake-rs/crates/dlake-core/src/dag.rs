@@ -24,13 +24,16 @@ pub struct Dag {
 fn header_imports(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32; // nested /- -/ comments
+    let mut pending = false; // an `import` whose names continue on the next lines
     for line in src.lines() {
         let s = line.trim();
         if depth > 0 || s.starts_with("/-") {
             depth += s.matches("/-").count() as i32 - s.matches("-/").count() as i32;
             continue;
         }
-        if s.is_empty() || s.starts_with("--") || s == "module" || s.starts_with("prelude") {
+        // `module  -- comment`, `prelude`, blank and comment lines are not commands
+        let first = s.split_whitespace().next().unwrap_or("");
+        if s.is_empty() || s.starts_with("--") || first == "module" || first == "prelude" {
             continue;
         }
         let mut words = s.split_whitespace().peekable();
@@ -38,17 +41,37 @@ fn header_imports(src: &str) -> Vec<String> {
             words.next();
         }
         if words.next() != Some("import") {
+            // a multi-line import list: `public import` then the names on following lines
+            if pending && is_module_name(s) {
+                out.push(s.to_string());
+                continue;
+            }
             break;
         }
         let mut name = words.next();
         if name == Some("all") {
             name = words.next();
         }
-        if let Some(n) = name {
-            out.push(n.to_string());
+        match name {
+            Some(n) => {
+                out.push(n.to_string());
+                pending = false;
+            }
+            None => pending = true,
         }
     }
     out
+}
+
+/// A bare qualified module name, as the continuation lines of an `import` block.
+fn is_module_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(char::is_whitespace)
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '«')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '\'' | '«' | '»'))
 }
 
 impl Dag {
@@ -112,15 +135,19 @@ impl Dag {
         fingerprint(self.to_json().to_string().as_bytes())
     }
 
-    /// Modules = `<lib>.lean` and every `.lean` under `<lib>/`, for each library.
-    pub fn from_sources(root: &Path, libs: &[String]) -> Result<Dag> {
+    /// Modules = `<lib>.lean` and every `.lean` under `<lib>/` (dots are path separators), per
+    /// library. With `lean`, the edges come from Lean's own parser (`lean_imports`); without it,
+    /// or for a file the parser rejects, from the header scanner below.
+    pub fn from_sources(root: &Path, libs: &[String], lean: Option<&Path>) -> Result<Dag> {
         let mut files = BTreeMap::new();
         for lib in libs {
-            let top = root.join(format!("{lib}.lean"));
+            // a library is a module path: Certificates.Data.X lives in Certificates/Data/X/
+            let path = lib.replace('.', "/");
+            let top = root.join(format!("{path}.lean"));
             if top.exists() {
                 files.insert(lib.clone(), top);
             }
-            let dir = root.join(lib);
+            let dir = root.join(&path);
             if dir.is_dir() {
                 walk(&dir, &mut |p| {
                     if p.extension().is_some_and(|e| e == "lean") {
@@ -141,14 +168,39 @@ impl Dag {
                 root.display()
             );
         }
+        let rel_of = |p: &Path| -> String {
+            p.strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut parsed: Option<BTreeMap<String, Vec<String>>> = None;
+        if let Some(lean) = lean {
+            let rels: Vec<String> = files.values().map(|p| rel_of(p)).collect();
+            match crate::lean_imports::imports(lean, root, &rels) {
+                Ok(map) => parsed = Some(map),
+                Err(e) => eprintln!(
+                    "dag: the Lean import parser failed ({e:#}); scanning headers instead"
+                ),
+            }
+        }
         let mut deps = BTreeMap::new();
         for (m, p) in &files {
-            let src =
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            let ds: BTreeSet<String> = header_imports(&src)
-                .into_iter()
-                .filter(|d| files.contains_key(d))
-                .collect();
+            let ds: BTreeSet<String> = match parsed.as_ref().and_then(|map| map.get(&rel_of(p))) {
+                Some(list) => list
+                    .iter()
+                    .filter(|d| files.contains_key(*d))
+                    .cloned()
+                    .collect(),
+                None => {
+                    let src = std::fs::read_to_string(p)
+                        .with_context(|| format!("reading {}", p.display()))?;
+                    header_imports(&src)
+                        .into_iter()
+                        .filter(|d| files.contains_key(d))
+                        .collect()
+                }
+            };
             deps.insert(m.clone(), ds.into_iter().collect());
         }
         Dag::new(deps)
@@ -226,8 +278,6 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn header_stops_at_first_command() {
         let src = "/- doc\n -/\nmodule\n\npublic import A.B\nimport all C\n-- c\nimport D\nopen X\nimport E\n";
@@ -262,10 +312,55 @@ mod tests {
     }
 
     #[test]
+    fn module_keyword_with_a_trailing_comment() {
+        let src = "module  -- shake: keep-all --deprecated_module: ignore\n\n\
+                   public import A.B\n\nnamespace X\n";
+        assert_eq!(header_imports(src), vec!["A.B"]);
+    }
+
+    #[test]
+    fn multi_line_imports() {
+        let src = "module\n\npublic import\n  A.B.C\n  A.D\npublic import E.F\nopen X\n";
+        assert_eq!(header_imports(src), vec!["A.B.C", "A.D", "E.F"]);
+    }
+
+    #[test]
     fn cycle_is_rejected() {
         let mut deps = BTreeMap::new();
         deps.insert("A".to_string(), vec!["B".to_string()]);
         deps.insert("B".to_string(), vec!["A".to_string()]);
         assert!(Dag::new(deps).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lib_path_tests {
+    use crate::dag::Dag;
+
+    #[test]
+    fn dotted_library_names_map_to_directories() {
+        let d = std::env::temp_dir().join(format!("dl-dagname-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("Certificates/Data/X/Nested")).unwrap();
+        std::fs::write(
+            d.join("Certificates/Data/X.lean"),
+            "import Certificates.Data.X.A",
+        )
+        .unwrap();
+        std::fs::write(d.join("Certificates/Data/X/A.lean"), "").unwrap();
+        std::fs::write(d.join("Certificates/Data/X/Nested/B.lean"), "").unwrap();
+        let dag = Dag::from_sources(&d, &["Certificates.Data.X".to_string()], None).unwrap();
+        assert_eq!(
+            dag.modules,
+            vec![
+                "Certificates.Data.X".to_string(),
+                "Certificates.Data.X.A".to_string(),
+                "Certificates.Data.X.Nested.B".to_string(),
+            ]
+        );
+        assert_eq!(
+            dag.deps["Certificates.Data.X"],
+            vec!["Certificates.Data.X.A"]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

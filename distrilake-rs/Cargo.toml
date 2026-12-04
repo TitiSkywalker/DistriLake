@@ -1,13 +1,23 @@
-[package]
-name = "distrilake"
+[workspace]
+resolver = "2"
+members = [
+    "crates/dlake-core",
+    "crates/dlake-net",
+    "crates/dlake-protocols",
+    "crates/dlake-cli",
+]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2021"
-description = "Distributed Lean builds: paradigms 1-4 of theory/formalization.md"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 serde_json = "1"
 toml = "0.8"
+dlake-core = { path = "crates/dlake-core" }
+dlake-net = { path = "crates/dlake-net" }
+dlake-protocols = { path = "crates/dlake-protocols" }
 
 [profile.release]
 opt-level = 3

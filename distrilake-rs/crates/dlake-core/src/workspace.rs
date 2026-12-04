@@ -1,0 +1,579 @@
+//! A worker's view of the Lean project: where sources and outputs live, how to call `lean`.
+//!
+//! Outputs follow Lake's layout, so a finished workspace is a normal Lake build directory:
+//!   <root>/.lake/build/lib/lean/A/B.olean (+ .olean.private / .olean.server), .ilean
+//!   <root>/.lake/build/ir/A/B.c
+//! Imports of the project's dependencies (Mathlib, ...) are found through LEAN_PATH, built
+//! from <root>/.lake/packages/*/.lake/build/lib/lean (prebuilt on every node).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+
+/// One `[[lean_lib]]` of lakefile.toml, as Lake interprets it.
+struct Lib {
+    name: String,
+    /// Lake `globs`; empty means the library covers its own root (name and its submodules)
+    globs: Vec<String>,
+    /// Lake `roots`: explicit module names
+    roots: Vec<String>,
+    /// `-D` options for this library
+    options: Vec<String>,
+}
+
+/// Does a Lake glob match this module? `Foo.+` is every module under `Foo`, `Foo.*` the direct
+/// children, anything else is the module itself.
+fn glob_matches(glob: &str, module: &str) -> bool {
+    if let Some(pre) = glob.strip_suffix(".+") {
+        module == pre || module.starts_with(&format!("{pre}."))
+    } else if let Some(pre) = glob.strip_suffix(".*") {
+        module
+            .strip_prefix(&format!("{pre}."))
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'))
+    } else {
+        glob == module
+    }
+}
+
+pub struct Workspace {
+    pub root: PathBuf,
+    pub lean: PathBuf,
+    pub build: PathBuf,
+    /// where the project's sources live: <root>, or <root>/<srcDir> when lakefile.toml sets one
+    pub src_root: PathBuf,
+    lean_path: String,
+    /// the lakefile's libraries, with their globs and `-D` options
+    specs: Vec<Lib>,
+    /// lakefile.toml `moreLeanArgs`, passed to every compile
+    more_args: Vec<String>,
+    pub libs: Vec<String>,
+}
+
+pub struct Compiled {
+    pub rc: i32,
+    pub log: Vec<u8>,
+    pub seconds: f64,
+    pub files: Vec<PathBuf>,
+}
+
+impl Workspace {
+    pub fn open(root: &Path, lean: &Path) -> Result<Workspace> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("workspace {}", root.display()))?;
+        let build = root.join(".lake/build");
+        let mut paths = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(root.join(".lake/packages")) {
+            let mut pkgs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            pkgs.sort();
+            for p in pkgs {
+                let lib = p.join(".lake/build/lib/lean");
+                if lib.is_dir() {
+                    paths.push(lib.to_string_lossy().into_owned());
+                }
+            }
+        }
+        paths.push(build.join("lib/lean").to_string_lossy().into_owned());
+        let (specs, src_root, more_args) = lakefile_specs(&root)?;
+        Ok(Workspace {
+            src_root,
+            lean: lean.to_path_buf(),
+            lean_path: paths.join(":"),
+            build,
+            libs: specs.iter().map(|l| l.name.clone()).collect(),
+            specs,
+            more_args,
+            root,
+        })
+    }
+
+    /// The library that owns `module`: an explicit root, else the most specific glob. Without
+    /// globs, a library owns its own root and the modules under it (Lake's default).
+    fn lib_of(&self, module: &str) -> Option<&Lib> {
+        let mut best: Option<(&Lib, usize)> = None;
+        for lib in &self.specs {
+            if lib.roots.iter().any(|r| r == module) {
+                best = Some((lib, usize::MAX)); // an explicit root beats any glob
+                continue;
+            }
+            for g in &lib.globs {
+                if glob_matches(g, module) && best.is_none_or(|(_, b)| g.len() > b) {
+                    best = Some((lib, g.len()));
+                }
+            }
+        }
+        if let Some((lib, _)) = best {
+            return Some(lib);
+        }
+        self.specs
+            .iter()
+            .filter(|l| l.globs.is_empty())
+            .filter(|l| module == l.name || module.starts_with(&format!("{}.", l.name)))
+            .max_by_key(|l| l.name.len())
+    }
+
+    fn rel(module: &str) -> String {
+        module.replace('.', "/")
+    }
+
+    pub fn source(&self, module: &str) -> PathBuf {
+        self.src_root.join(format!("{}.lean", Self::rel(module)))
+    }
+
+    /// Is the module's olean here — built on this node, or written to a disk it shares?
+    /// Used when a supernode companion is told that a bundle is available without a transfer.
+    pub fn has_module(&self, module: &str) -> bool {
+        self.build
+            .join(format!("lib/lean/{}.olean", Self::rel(module)))
+            .is_file()
+    }
+
+    /// Compile one module with `lean`.
+    pub fn compile(&self, module: &str) -> Result<Compiled> {
+        self.compile_with(module, None)
+    }
+
+    /// Compile one module under `perf stat`, for `dlake costs` only: returns the result and
+    /// the instruction counts (instructions:u, instructions:k) of that one run. Build runs
+    /// never measure; scheduling takes w(v) from the `.dlake`, not from here.
+    pub fn compile_measured(&self, module: &str) -> Result<(Compiled, u64, u64)> {
+        let perf = std::env::temp_dir().join(format!(
+            "dl-{}-{}.perf",
+            std::process::id(),
+            Self::rel(module).replace('/', "_")
+        ));
+        let c = self.compile_with(module, Some(&perf))?;
+        let text = std::fs::read_to_string(&perf).unwrap_or_default();
+        let _ = std::fs::remove_file(&perf);
+        match parse_perf(&text) {
+            (Some(u), Some(k)) => Ok((c, u, k)),
+            _ => bail!(
+                "perf stat gave no instruction counts for {module} \
+                 (hardware counters unavailable? check kernel.perf_event_paranoid):\n{text}"
+            ),
+        }
+    }
+
+    fn compile_with(&self, module: &str, perf: Option<&Path>) -> Result<Compiled> {
+        let rel = Self::rel(module);
+        let olean = self.build.join(format!("lib/lean/{rel}.olean"));
+        let ilean = self.build.join(format!("lib/lean/{rel}.ilean"));
+        let c = self.build.join(format!("ir/{rel}.c"));
+        for f in [&olean, &c] {
+            std::fs::create_dir_all(f.parent().unwrap())?;
+        }
+        let mut cmd = match perf {
+            Some(p) => {
+                let mut c = Command::new("perf");
+                c.args(["stat", "-x,", "-e", "instructions:u,instructions:k", "-o"])
+                    .arg(p)
+                    .arg("--");
+                c.arg(&self.lean);
+                c
+            }
+            None => Command::new(&self.lean),
+        };
+        if let Some(lib) = self.lib_of(module) {
+            for o in &lib.options {
+                cmd.arg("-D").arg(o);
+            }
+        }
+        for a in &self.more_args {
+            cmd.arg(a);
+        }
+        cmd.arg(self.source(module))
+            .arg("-o")
+            .arg(&olean)
+            .arg("-i")
+            .arg(&ilean)
+            .arg("-c")
+            .arg(&c);
+        cmd.env("LEAN_PATH", &self.lean_path)
+            .current_dir(&self.root);
+        let t = std::time::Instant::now();
+        let out = cmd
+            .output()
+            .with_context(|| format!("running {}", self.lean.display()))?;
+        let seconds = t.elapsed().as_secs_f64();
+        let mut log = out.stdout;
+        log.extend_from_slice(&out.stderr);
+        let rc = out.status.code().unwrap_or(1);
+        let files = [
+            olean.clone(),
+            olean.with_extension("olean.private"),
+            olean.with_extension("olean.server"),
+            ilean,
+            c,
+        ]
+        .into_iter()
+        .filter(|f| f.exists())
+        .collect();
+        Ok(Compiled {
+            rc,
+            log,
+            seconds,
+            files,
+        })
+    }
+}
+
+/// instructions:u and instructions:k from `perf stat -x,` output; None for a counter that is
+/// absent or "<not supported>" / "<not counted>".
+pub fn parse_perf(text: &str) -> (Option<u64>, Option<u64>) {
+    let (mut u, mut k) = (None, None);
+    for l in text.lines() {
+        let f: Vec<&str> = l.split(',').collect();
+        if f.len() > 2 {
+            let v = f[0].trim().parse::<u64>().ok();
+            match f[2].trim() {
+                "instructions:u" => u = v,
+                "instructions:k" => k = v,
+                _ => {}
+            }
+        }
+    }
+    (u, k)
+}
+
+/// Library names and their `leanOptions`, per library. (as `name=value` for `-D`) from lakefile.toml.
+/// Flatten one `leanOptions` entry to `(dotted key, value)` pairs, as Lake does.
+fn flatten_option(prefix: &str, v: &toml::Value, out: &mut Vec<(String, String)>) -> Result<()> {
+    match v {
+        toml::Value::Table(t) => {
+            for (k, inner) in t {
+                flatten_option(&format!("{prefix}.{k}"), inner, out)?;
+            }
+        }
+        toml::Value::Boolean(b) => out.push((prefix.to_string(), b.to_string())),
+        toml::Value::Integer(i) => out.push((prefix.to_string(), i.to_string())),
+        toml::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        other => bail!("unsupported leanOptions value {prefix} = {other}"),
+    }
+    Ok(())
+}
+
+/// The lakefile's libraries, `-D` options and `moreLeanArgs`: lakefile.toml if present, else the
+/// Lean lakefile.lean (its common forms: `lean_lib X where globs := #[.submodules `X]`).
+fn lakefile_specs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+    if root.join("lakefile.toml").is_file() {
+        return lakefile_libs(root);
+    }
+    if root.join("lakefile.lean").is_file() {
+        return lakefile_lean(root);
+    }
+    bail!(
+        "{}: neither lakefile.toml nor lakefile.lean (only those two are supported)",
+        root.display()
+    )
+}
+
+/// A Lean `lakefile.lean`: the package's `leanOptions`, its `lean_lib` blocks with `globs` and
+/// `roots`, `srcDir` and `moreLeanArgs`. A reader for the standard shapes, not an evaluator.
+fn lakefile_lean(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+    let text = std::fs::read_to_string(root.join("lakefile.lean"))?;
+    let head = text.split("lean_lib").next().unwrap_or("");
+    let mut global: Vec<(String, String)> = Vec::new();
+    if let Some(opts) = head.split("leanOptions").nth(1).and_then(array_body) {
+        for ent in split_entries(&opts) {
+            // <`autoImplicit, false>  /  <`maxHeartbeats, (4000000 : Nat)>
+            let inner = ent.trim().trim_matches(['⟨', '⟩', '<', '>']);
+            if let Some((k, v)) = inner.split_once(',') {
+                let k = k.trim().trim_start_matches('`').trim().to_string();
+                let v = v
+                    .trim()
+                    .trim_start_matches('(')
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(')')
+                    .trim_matches('"')
+                    .to_string();
+                if !k.is_empty() && !v.is_empty() {
+                    global.push((k, v));
+                }
+            }
+        }
+    }
+    let mut specs = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("lean_lib") {
+        let after = rest[i + "lean_lib".len()..].trim_start();
+        let name_end = after
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(after.len());
+        let name = lean_name(&after[..name_end]);
+        let body_end = after
+            .find("\nlean_lib")
+            .or_else(|| after.find("\n@["))
+            .or_else(|| after.find("\npackage"))
+            .unwrap_or(after.len());
+        let body = &after[..body_end];
+        let mut globs = Vec::new();
+        if let Some(g) = body.find("globs").and_then(|j| array_body(&body[j..])) {
+            for ent in split_entries(&g) {
+                let ent = ent.trim();
+                if let Some(n) = ent
+                    .strip_prefix(".submodules")
+                    .or_else(|| ent.strip_prefix(".andSubmodules"))
+                {
+                    globs.push(format!("{}.+", lean_name(n)));
+                } else if let Some(n) = ent.strip_prefix(".one") {
+                    globs.push(lean_name(n));
+                }
+            }
+        }
+        let mut roots = Vec::new();
+        if let Some(r) = body.find("roots").and_then(|j| array_body(&body[j..])) {
+            for ent in split_entries(&r) {
+                let n = lean_name(ent.trim());
+                if !n.is_empty() {
+                    roots.push(n);
+                }
+            }
+        }
+        if !name.is_empty() {
+            specs.push(Lib {
+                name,
+                globs,
+                roots,
+                options: global.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            });
+        }
+        rest = &after[body_end..];
+    }
+    if specs.is_empty() {
+        bail!("{}: no `lean_lib` found", root.display());
+    }
+    let src_root = match text
+        .split("srcDir")
+        .nth(1)
+        .and_then(|t| t.split('"').nth(1))
+    {
+        Some(d) => root.join(d),
+        None => root.to_path_buf(),
+    };
+    let more_args = text
+        .split("moreLeanArgs")
+        .nth(1)
+        .and_then(array_body)
+        .map(|b| {
+            split_entries(&b)
+                .into_iter()
+                .map(|e| e.trim().trim_matches('"').to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((specs, src_root, more_args))
+}
+
+/// The text between the first `#[` at or after `at` and its matching `]`.
+fn array_body(at: &str) -> Option<String> {
+    let start = at.find("#[")? + 2;
+    let mut depth = 1;
+    for (i, c) in at[start..].char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at[start..start + i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Entries of a `#[...]` array, split on top-level commas.
+fn split_entries(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '⟨' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '⟩' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// `` `Foo.Bar `` / `«Foo.Bar»` / `Foo` -> `Foo.Bar`
+fn lean_name(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('`')
+        .trim()
+        .trim_matches('«')
+        .trim_matches('»')
+        .trim()
+        .to_string()
+}
+
+/// Library names, their `-D` options, and the source root (`srcDir`, else the project root).
+fn lakefile_libs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+    let path = root.join("lakefile.toml");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("{} (only lakefile.toml is supported)", path.display()))?;
+    let v: toml::Value = toml::from_str(&text)?;
+    let global = v
+        .get("leanOptions")
+        .and_then(|o| o.as_table())
+        .cloned()
+        .unwrap_or_default();
+    fn strings(v: Option<&toml::Value>) -> Vec<String> {
+        v.and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let mut specs = Vec::new();
+    for lib in v
+        .get("lean_lib")
+        .and_then(|l| l.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+    {
+        let name = lib
+            .get("name")
+            .and_then(|n| n.as_str())
+            .context("lean_lib without name")?
+            .to_string();
+        let mut o = global.clone();
+        if let Some(t) = lib.get("leanOptions").and_then(|o| o.as_table()) {
+            o.extend(t.clone());
+        }
+        // Lake flattens a nested table to dotted keys: [leanOptions] pp.unicode.fun = true
+        // becomes -Dpp.unicode.fun=true
+        let mut flat = Vec::new();
+        for (k, val) in &o {
+            flatten_option(k, val, &mut flat)?;
+        }
+        specs.push(Lib {
+            name,
+            globs: strings(lib.get("globs")),
+            roots: strings(lib.get("roots")),
+            options: flat.into_iter().map(|(k, v)| format!("{k}={v}")).collect(),
+        });
+    }
+    let src_root = match v.get("srcDir").and_then(|d| d.as_str()) {
+        Some(d) => root.join(d),
+        None => root.to_path_buf(),
+    };
+    Ok((specs, src_root, strings(v.get("moreLeanArgs"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_perf;
+
+    #[test]
+    fn perf_counts() {
+        let ok = "# started on ...\n\n161871,,instructions:u,411350,100.00,,\n613888,,instructions:k,411350,100.00,,\n";
+        assert_eq!(parse_perf(ok), (Some(161871), Some(613888)));
+        let unsupported = "<not supported>,,instructions:u,0,100.00,,\n<not supported>,,instructions:k,0,100.00,,\n";
+        assert_eq!(parse_perf(unsupported), (None, None));
+        assert_eq!(parse_perf(""), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::flatten_option;
+
+    #[test]
+    fn nested_options_flatten_like_lake() {
+        let v: toml::Value =
+            toml::from_str("pp.unicode.fun = true\nmaxHeartbeats = 4000000\nname.x = \"y\"")
+                .unwrap();
+        let mut out = Vec::new();
+        for (k, val) in v.as_table().unwrap() {
+            flatten_option(k, val, &mut out).unwrap();
+        }
+        let mut flags: Vec<String> = out.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        flags.sort();
+        assert_eq!(
+            flags,
+            vec!["maxHeartbeats=4000000", "name.x=y", "pp.unicode.fun=true"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob_matches;
+
+    #[test]
+    fn lake_globs() {
+        // Foo.+ is every module under Foo, Foo.* only its direct children
+        assert!(glob_matches(
+            "GroundTheory.LocalFields.+",
+            "GroundTheory.LocalFields.Interface"
+        ));
+        assert!(glob_matches("A.+", "A"));
+        assert!(!glob_matches(
+            "GroundTheory.LocalFields.+",
+            "GroundTheory.GlobalFields.X"
+        ));
+        assert!(glob_matches("A.*", "A.B"));
+        assert!(!glob_matches("A.*", "A.B.C"));
+        assert!(glob_matches("A.B", "A.B"));
+        assert!(!glob_matches("A.B", "A.B.C"));
+    }
+}
+
+#[cfg(test)]
+mod leanfile_tests {
+    use super::lakefile_lean;
+
+    #[test]
+    fn reads_a_lean_lakefile() {
+        let d = std::env::temp_dir().join(format!("dl-leanfile-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("P2M")).unwrap();
+        std::fs::write(
+            d.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage flt where\n  leanOptions := #[\n    \
+             ⟨`autoImplicit, false⟩,\n    ⟨`maxHeartbeats, (4000000 : Nat)⟩\n  ]\n\
+             moreLeanArgs := #[\"--tstack=400000\"]\n\n\
+             lean_lib P2M where\n  globs := #[.submodules `P2M]\n\n\
+             lean_lib FinalCheck where\n  roots := #[`FinalCheck]\n",
+        )
+        .unwrap();
+        let (specs, src_root, more) = lakefile_lean(&d).unwrap();
+        assert_eq!(src_root, d);
+        assert_eq!(more, vec!["--tstack=400000"]);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "P2M");
+        assert_eq!(specs[0].globs, vec!["P2M.+"]);
+        assert!(
+            specs[0].options.contains(&"autoImplicit=false".to_string()),
+            "{:?}",
+            specs[0].options
+        );
+        assert!(
+            specs[0]
+                .options
+                .contains(&"maxHeartbeats=4000000".to_string()),
+            "{:?}",
+            specs[0].options
+        );
+        assert_eq!(specs[1].roots, vec!["FinalCheck"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
