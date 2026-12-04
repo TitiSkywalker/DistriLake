@@ -138,14 +138,15 @@ impl Workspace {
     /// the instruction counts (instructions:u, instructions:k) of that one run. Build runs
     /// never measure; scheduling takes w(v) from the `.dlake`, not from here.
     pub fn compile_measured(&self, module: &str) -> Result<(Compiled, u64, u64)> {
-        let perf = std::env::temp_dir().join(format!(
-            "dl-{}-{}.perf",
-            std::process::id(),
-            Self::rel(module).replace('/', "_")
-        ));
-        let c = self.compile_with(module, Some(&perf))?;
-        let text = std::fs::read_to_string(&perf).unwrap_or_default();
-        let _ = std::fs::remove_file(&perf);
+        // one uniquely named file per compile, so several compiles in flight cannot collide
+        let perf = tempfile::Builder::new()
+            .prefix("dl-perf-")
+            .suffix(".perf")
+            .tempfile()
+            .context("creating a temp file for perf")?;
+        let c = self.compile_with(module, Some(perf.path()))?;
+        let text = std::fs::read_to_string(perf.path()).unwrap_or_default();
+        drop(perf);
         match parse_perf(&text) {
             (Some(u), Some(k)) => Ok((c, u, k)),
             _ => bail!(
@@ -544,10 +545,10 @@ mod leanfile_tests {
 
     #[test]
     fn reads_a_lean_lakefile() {
-        let d = std::env::temp_dir().join(format!("dl-leanfile-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("P2M")).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("P2M")).unwrap();
         std::fs::write(
-            d.join("lakefile.lean"),
+            d.path().join("lakefile.lean"),
             "import Lake\nopen Lake DSL\n\npackage flt where\n  leanOptions := #[\n    \
              ⟨`autoImplicit, false⟩,\n    ⟨`maxHeartbeats, (4000000 : Nat)⟩\n  ]\n\
              moreLeanArgs := #[\"--tstack=400000\"]\n\n\
@@ -555,8 +556,8 @@ mod leanfile_tests {
              lean_lib FinalCheck where\n  roots := #[`FinalCheck]\n",
         )
         .unwrap();
-        let (specs, src_root, more) = lakefile_lean(&d).unwrap();
-        assert_eq!(src_root, d);
+        let (specs, src_root, more) = lakefile_lean(d.path()).unwrap();
+        assert_eq!(src_root, d.path().to_path_buf());
         assert_eq!(more, vec!["--tstack=400000"]);
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].name, "P2M");
@@ -574,6 +575,5 @@ mod leanfile_tests {
             specs[0].options
         );
         assert_eq!(specs[1].roots, vec!["FinalCheck"]);
-        std::fs::remove_dir_all(&d).unwrap();
     }
 }

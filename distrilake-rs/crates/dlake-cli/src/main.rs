@@ -1,9 +1,13 @@
 //! distrilake: distributed Lean builds, protocols 1-4 of theory/protocol.md.
 //!
+//! The command line is declared with clap: `distrilake <SUBCOMMAND> --help` documents every
+//! subcommand and option, and this comment is the overview.
+//!
 //! The inputs of every node are the Lean project (`--root`), its DAG (`--dag DAG.json`) and
 //! w(v), the instructions to compile each module (`--costs COSTS.json`).
 //!
-//!   distrilake dag   --root DIR [--out DAG.json]    DAG.json from the sources' import headers
+//!   distrilake dag   --root DIR [--out DAG.json] [--scan-imports]
+//!       DAG.json from the sources' import headers
 //!   distrilake costs --root DIR --dag DAG.json --out COSTS.json [--jobs J] [--lean PATH]
 //!                    [--events E.jsonl]
 //!     w(v) of every module: one `lean` per module under `perf stat` (instructions:u + :k),
@@ -56,21 +60,246 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
 
 use dlake_net::proto::Hello;
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
+// ---- the command line ----------------------------------------------------------------------
+
+/// distrilake: distributed Lean builds, protocols 1-4 of theory/protocol.md.
+#[derive(Parser)]
+#[command(name = "distrilake", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-fn flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+#[derive(Subcommand)]
+enum Cmd {
+    /// DAG.json from the sources' import headers
+    Dag(DagArgs),
+    /// w(v) of every module, one `lean` per module under `perf stat`
+    Costs(CostsArgs),
+    /// protocols 1-3: hand the modules of the DAG to N workers
+    Manager(ManagerArgs),
+    /// protocols 1-3: build the modules the manager hands out
+    Worker(WorkerArgs),
+    /// protocol 4: N workers in one full mesh, no manager
+    Peer(PeerArgs),
+    /// merge one run's per-node traces into one file
+    Trace(TraceArgs),
+    /// profile a project into a .dlake: DAG, w(v) and the project fingerprint
+    Profile(ProfileArgs),
+    /// check that this node's inputs agree with every node it talks to
+    Check(CheckArgs),
+    /// run the protocol of a config file
+    Build(BuildArgs),
 }
 
-fn need(args: &[String], name: &str) -> Result<String> {
-    arg(args, name).with_context(|| format!("missing {name}"))
+/// The Lean project and the `lean` binary every subcommand starts from.
+#[derive(Args)]
+struct ProjectArgs {
+    /// the Lean project
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+    /// the `lean` binary [$LEAN, else `lean` on PATH]
+    #[arg(long, value_name = "PATH")]
+    lean: Option<PathBuf>,
+}
+
+impl ProjectArgs {
+    fn lean(&self) -> PathBuf {
+        self.lean.clone().unwrap_or_else(default_lean)
+    }
+}
+
+/// What a manager, worker or peer reads besides its own role: the inputs and the run's logs.
+#[derive(Args)]
+struct ClusterArgs {
+    #[command(flatten)]
+    project: ProjectArgs,
+    /// DAG.json (required)
+    #[arg(long, value_name = "DAG.json")]
+    dag: Option<PathBuf>,
+    /// COSTS.json: w(v) of every module (required)
+    #[arg(long, value_name = "COSTS.json")]
+    costs: Option<PathBuf>,
+    /// this node's event log
+    #[arg(long, value_name = "E.jsonl")]
+    events: Option<String>,
+    /// this node's trace, for `distrilake trace`
+    #[arg(long, value_name = "FILE")]
+    trace: Option<String>,
+    /// optional shared secret, sent in clear
+    #[arg(long, env = "DISTRILAKE_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+}
+
+impl ClusterArgs {
+    /// --token, else $DISTRILAKE_TOKEN; an empty secret means none.
+    fn secret(&self) -> Option<String> {
+        self.token.clone().filter(|t| !t.is_empty())
+    }
+}
+
+#[derive(Args)]
+struct DagArgs {
+    #[command(flatten)]
+    project: ProjectArgs,
+    /// write DAG.json here instead of stdout
+    #[arg(long, value_name = "DAG.json")]
+    out: Option<PathBuf>,
+    /// read the import headers ourselves instead of asking `lean`
+    #[arg(long)]
+    scan_imports: bool,
+}
+
+#[derive(Args)]
+struct CostsArgs {
+    #[command(flatten)]
+    project: ProjectArgs,
+    /// DAG.json (required)
+    #[arg(long, value_name = "DAG.json")]
+    dag: Option<PathBuf>,
+    /// COSTS.json to write
+    #[arg(long, value_name = "COSTS.json")]
+    out: PathBuf,
+    /// `lean` compiles at a time
+    #[arg(long, value_name = "J", default_value_t = 1)]
+    jobs: usize,
+    /// per-compile event log
+    #[arg(long, value_name = "E.jsonl")]
+    events: Option<String>,
+}
+
+#[derive(Args)]
+struct ManagerArgs {
+    #[command(flatten)]
+    cluster: ClusterArgs,
+    /// protocol version: 1 single FCFS, 2 multiple FCFS, 3 weighted
+    #[arg(long, value_name = "P")]
+    protocol: u32,
+    /// number of workers (at least 1)
+    #[arg(long, value_name = "N")]
+    workers: usize,
+    /// address to listen on
+    #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:8765")]
+    listen: String,
+    /// protocol 3 only: scheduling interval, seconds (finite, >= 0)
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 0.1,
+        allow_hyphen_values = true
+    )]
+    t: f64,
+}
+
+#[derive(Args)]
+struct WorkerArgs {
+    #[command(flatten)]
+    cluster: ClusterArgs,
+    /// protocol version: 1, 2 or 3
+    #[arg(long, value_name = "P")]
+    protocol: u32,
+    /// this worker's index, 2..N+1 (node 1 is the manager)
+    #[arg(long, value_name = "I")]
+    node: usize,
+    /// the manager's address
+    #[arg(long, value_name = "ADDR")]
+    manager: String,
+    /// places this worker may hold (default 8; protocol 1 needs n = 1)
+    #[arg(long, value_name = "JOBS")]
+    n: Option<usize>,
+}
+
+#[derive(Args)]
+struct PeerArgs {
+    #[command(flatten)]
+    cluster: ClusterArgs,
+    /// this node's index, 1..N
+    #[arg(long, value_name = "I")]
+    node: usize,
+    /// every worker's address, in index order
+    #[arg(
+        long,
+        value_name = "ADDR1,ADDR2,...",
+        value_delimiter = ',',
+        required = true
+    )]
+    peers: Vec<String>,
+    /// places this worker may hold (default 8)
+    #[arg(long, value_name = "JOBS")]
+    n: Option<usize>,
+}
+
+#[derive(Args)]
+struct TraceArgs {
+    /// the merged trace to write
+    #[arg(value_name = "OUT.jsonl")]
+    out: String,
+    /// one run's node traces
+    #[arg(value_name = "NODE_TRACE.jsonl", required = true)]
+    inputs: Vec<String>,
+}
+
+#[derive(Args)]
+struct ProfileArgs {
+    /// the project (default: --root)
+    #[arg(value_name = "PROJECT")]
+    project: Option<PathBuf>,
+    /// the project, when not given as PROJECT
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
+    /// the .dlake to write (default: next to the project, <PROJECT>.dlake)
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// do not measure w(v): every module gets cost 1
+    #[arg(long)]
+    no_cost: bool,
+    /// `lean` compiles at a time
+    #[arg(long, value_name = "J", default_value_t = 1)]
+    jobs: usize,
+    /// per-compile event log
+    #[arg(long, value_name = "E.jsonl")]
+    events: Option<String>,
+    /// rows of an earlier run (its events file) to resume from
+    #[arg(long, value_name = "FILE")]
+    resume_from: Option<PathBuf>,
+    /// start over instead of resuming
+    #[arg(long)]
+    no_resume: bool,
+    /// the `lean` binary [$LEAN, else `lean` on PATH]
+    #[arg(long, value_name = "PATH")]
+    lean: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// this node's config (theory/design.md)
+    #[arg(value_name = "CONFIG.toml")]
+    config: PathBuf,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    /// this node's config (theory/design.md)
+    #[arg(value_name = "CONFIG.toml")]
+    config: PathBuf,
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Dag(a) => dag_cmd(a),
+        Cmd::Costs(a) => costs_cmd(a),
+        Cmd::Manager(a) => manager_cmd(a),
+        Cmd::Worker(a) => worker_cmd(a),
+        Cmd::Peer(a) => peer_cmd(a),
+        Cmd::Trace(a) => trace::merge(&a.inputs, &a.out),
+        Cmd::Profile(a) => profile_cmd(a),
+        Cmd::Check(a) => check(&a.config),
+        Cmd::Build(a) => build(&a.config),
+    }
 }
 
 fn default_lean() -> PathBuf {
@@ -79,17 +308,30 @@ fn default_lean() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("lean"))
 }
 
-/// The shared secret, if any: --token, else $DISTRILAKE_TOKEN.
-fn token(args: &[String]) -> Option<String> {
-    arg(args, "--token")
-        .or_else(|| std::env::var("DISTRILAKE_TOKEN").ok())
-        .filter(|t| !t.is_empty())
+/// The protocol of a manager or worker: 1..3 (protocol 4 is `distrilake peer`).
+fn protocol(p: u32) -> Result<u32> {
+    ensure!(
+        (1..=3).contains(&p),
+        "--protocol must be 1, 2 or 3 here (protocol 4 is `distrilake peer`)"
+    );
+    Ok(p)
+}
+
+/// --t as a Duration. `Duration::from_secs_f64` panics on a negative or NaN value, so the
+/// number is checked first.
+fn seconds(t: f64) -> Result<Duration> {
+    ensure!(
+        t.is_finite() && t >= 0.0,
+        "--t must be a finite number of seconds >= 0, got {t}"
+    );
+    Ok(Duration::from_secs_f64(t))
 }
 
 /// w(v) per module from a JSON object {module: instructions}; every module must have one.
-fn load_costs(path: &str, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
-    let v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {path}"))?)?;
+fn load_costs(path: &Path, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
+    let v: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )?;
     let obj = v
         .as_object()
         .context("costs file must be a JSON object {module: w(v)}")?;
@@ -98,210 +340,196 @@ fn load_costs(path: &str, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
         let w = obj
             .get(m)
             .and_then(|x| x.as_f64())
-            .with_context(|| format!("{path}: no cost for {m}"))?;
-        ensure!(w > 0.0, "{path}: cost of {m} must be positive");
+            .with_context(|| format!("{}: no cost for {m}", path.display()))?;
+        ensure!(w > 0.0, "{}: cost of {m} must be positive", path.display());
         out.insert(m.clone(), w.round() as u64);
     }
     Ok(out)
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    // distrilake trace OUT.jsonl NODE_TRACE...: merge the per-node traces of one run
-    if args.get(1).map(String::as_str) == Some("trace") {
-        let (Some(out), inputs) = (args.get(2), &args[3.min(args.len())..]) else {
-            bail!("usage: distrilake trace OUT.jsonl NODE_TRACE.jsonl...");
+/// `distrilake dag`: write DAG.json from the sources' import headers.
+fn dag_cmd(a: DagArgs) -> Result<()> {
+    let lean = a.project.lean();
+    let ws = workspace::Workspace::open(&a.project.root, &lean)?;
+    let d = dag::Dag::from_sources(
+        Path::new(&ws.src_root),
+        &ws.libs,
+        if a.scan_imports {
+            None
+        } else {
+            Some(lean.as_path())
+        },
+    )?;
+    let json = serde_json::to_string_pretty(&d.to_json())?;
+    match &a.out {
+        Some(p) => {
+            std::fs::write(p, json + "\n").with_context(|| format!("writing {}", p.display()))?;
+            eprintln!("{} modules written to {}", d.modules.len(), p.display());
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+/// `distrilake costs`: measure w(v) of every module of the DAG, write COSTS.json.
+fn costs_cmd(a: CostsArgs) -> Result<()> {
+    let ws = workspace::Workspace::open(&a.project.root, &a.project.lean())?;
+    let dag_path = a.dag.as_deref().context("missing --dag")?;
+    let dag = dag::Dag::load(dag_path, Path::new(&ws.src_root))?;
+    costs::run(
+        ws,
+        &dag,
+        costs::Config {
+            jobs: a.jobs,
+            out: Some(a.out.to_string_lossy().into_owned()),
+            events: a.events,
+            resume: None,
+            resume_from: None,
+            resume_key: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// The inputs of a legacy run (manager/worker/peer), loaded against the project's sources.
+struct Run {
+    ws: workspace::Workspace,
+    dag: dag::Dag,
+    costs: BTreeMap<String, u64>,
+    hello: Hello,
+}
+
+impl Run {
+    fn load(c: &ClusterArgs) -> Result<Run> {
+        // --dag and --costs are checked here rather than with clap's `required` so the refusal
+        // keeps the "missing --dag" wording tests/e2e.sh greps for.
+        let dag_path = c.dag.as_deref().context("missing --dag")?;
+        let costs_path = c.costs.as_deref().context("missing --costs")?;
+        let ws = workspace::Workspace::open(&c.project.root, &c.project.lean())?;
+        let dag = dag::Dag::load(dag_path, Path::new(&ws.src_root))?;
+        let costs = load_costs(costs_path, &dag)?;
+        let hello = Hello {
+            dag: dag.fingerprint(),
+            costs: Some(dag::fingerprint(serde_json::to_string(&costs)?.as_bytes())),
+            project: None, // the legacy subcommands do not fingerprint the project; `dlake build` does
+            supernodes: None, // legacy runs have no shared disks: every node alone
+            token: c.secret(),
         };
-        return trace::merge(inputs, out);
-    }
-    // dlake profile|check|build CONFIG ... (theory/design.md); config.toml carries every input
-    match args.get(1).map(String::as_str) {
-        Some("profile") => return profile(&args),
-        Some("check") => return check(&args),
-        Some("build") => return build(&args),
-        _ => {}
-    }
-    let root = PathBuf::from(need(&args, "--root")?);
-    let lean = arg(&args, "--lean")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_lean);
-
-    // distrilake dag: write DAG.json from the sources' import headers (see `distrilake dag --help`)
-    if args.get(1).map(String::as_str) == Some("dag") {
-        let ws = workspace::Workspace::open(&root, &lean)?;
-        let scan = flag(&args, "--scan-imports");
-        let d = dag::Dag::from_sources(
-            Path::new(&ws.src_root),
-            &ws.libs,
-            if scan { None } else { Some(lean.as_path()) },
-        )?;
-        let json = serde_json::to_string_pretty(&d.to_json())?;
-        match arg(&args, "--out") {
-            Some(p) => eprintln!("{} modules written to {p}", d.modules.len()),
-            None => println!("{json}"),
-        }
-        if let Some(p) = arg(&args, "--out") {
-            std::fs::write(&p, json + "\n").with_context(|| format!("writing {p}"))?;
-        }
-        return Ok(());
-    }
-
-    // distrilake costs: measure w(v) of every module of the DAG, write COSTS.json
-    if args.get(1).map(String::as_str) == Some("costs") {
-        let ws = workspace::Workspace::open(&root, &lean)?;
-        let dag = dag::Dag::load(Path::new(&need(&args, "--dag")?), Path::new(&ws.root))?;
-        let jobs = arg(&args, "--jobs")
-            .map(|j| j.parse())
-            .transpose()?
-            .unwrap_or(1);
-        costs::run(
+        Ok(Run {
             ws,
-            &dag,
-            costs::Config {
-                jobs,
-                out: Some(need(&args, "--out")?),
-                events: arg(&args, "--events"),
-                resume: None,
-                resume_from: None,
-                resume_key: None,
-            },
-        )?;
-        return Ok(());
+            dag,
+            costs,
+            hello,
+        })
     }
+}
 
-    let ws = workspace::Workspace::open(&root, &lean)?;
-    let dag_path = need(&args, "--dag")?;
-    let dag = dag::Dag::load(Path::new(&dag_path), Path::new(&ws.src_root))?;
-    let costs = load_costs(&need(&args, "--costs")?, &dag)?;
-    let hello = Hello {
-        dag: dag.fingerprint(),
-        costs: Some(dag::fingerprint(serde_json::to_string(&costs)?.as_bytes())),
-        project: None, // the legacy subcommands do not fingerprint the project; `dlake build` does
-        supernodes: None, // legacy runs have no shared disks: every node alone
-        token: token(&args),
-    };
-    let protocol = |args: &[String]| -> Result<u32> {
-        let p: u32 = need(args, "--protocol")?.parse()?;
-        if !(1..=3).contains(&p) {
-            bail!("--protocol must be 1, 2 or 3 here (protocol 4 is `distrilake peer`)");
-        }
-        Ok(p)
-    };
-    let events = arg(&args, "--events");
-    let trace = arg(&args, "--trace");
-    let n = || -> Result<usize> {
-        Ok(arg(&args, "--n")
-            .map(|n| n.parse())
-            .transpose()?
-            .unwrap_or(8))
-    };
-    match args.get(1).map(String::as_str) {
-        Some("manager") => {
-            let p = protocol(&args)?;
-            let workers: usize = need(&args, "--workers")?.parse()?;
-            if workers == 0 {
-                bail!("--workers must be at least 1");
-            }
-            let listen = arg(&args, "--listen").unwrap_or_else(|| "0.0.0.0:8765".into());
-            let modules = dag.modules.iter().cloned().collect();
-            let events = events.unwrap_or_else(|| "manager.jsonl".into());
-            match p {
-                1 => protocol1::manager(
-                    listen,
-                    workers,
-                    modules,
-                    events,
-                    hello,
-                    trace,
-                    config::Supernodes::implicit(),
-                ),
-                2 => protocol2::manager(
-                    listen,
-                    workers,
-                    modules,
-                    events,
-                    hello,
-                    trace,
-                    config::Supernodes::implicit(),
-                ),
-                _ => {
-                    // the doc's t = 0.1 s unless overridden
-                    let t =
-                        Duration::from_secs_f64(arg(&args, "--t").map_or(Ok(0.1), |t| t.parse())?);
-                    protocol3::manager(
-                        listen,
-                        workers,
-                        modules,
-                        events,
-                        t,
-                        hello,
-                        trace,
-                        config::Supernodes::implicit(),
-                    )
-                }
-            }
-        }
-        Some("worker") => {
-            let p = protocol(&args)?;
-            let node: usize = need(&args, "--node")?.parse()?;
-            if node < 2 {
-                bail!("worker indices are 2..N+1 (node 1 is the manager)");
-            }
-            let manager = need(&args, "--manager")?;
-            let inputs = centralized::Inputs {
-                manager,
-                node,
-                events,
-                dag,
-                ws,
-                hello,
-                trace,
-            };
-            match p {
-                1 => {
-                    if arg(&args, "--n").is_some_and(|n| n != "1") {
-                        bail!("protocol 1 has n = 1");
-                    }
-                    protocol1::worker(inputs)
-                }
-                2 => protocol2::worker(inputs, n()?),
-                _ => protocol3::worker(inputs, n()?, costs),
-            }
-        }
-        Some("peer") => {
-            let peers: Vec<String> = need(&args, "--peers")?
-                .split(',')
-                .map(str::to_string)
-                .collect();
-            let node = need(&args, "--node")?.parse()?;
-            protocol4::run(
-                protocol4::Config {
-                    node,
-                    peers,
-                    supers: config::Supernodes::implicit(),
-                    n: n()?,
-                    costs,
-                    events,
-                    hello,
-                    trace,
-                },
-                dag,
-                ws,
-            )
-        }
-        _ => bail!(
-            "usage: dlake profile|check|build, or distrilake dag|costs|trace|manager|worker|peer \
-             (see the module doc in src/main.rs)"
+/// `distrilake manager`: protocols 1-3, one manager that hands modules to its workers.
+fn manager_cmd(a: ManagerArgs) -> Result<()> {
+    let p = protocol(a.protocol)?;
+    ensure!(a.workers >= 1, "--workers must be at least 1");
+    let t = seconds(a.t)?;
+    let run = Run::load(&a.cluster)?;
+    let modules = run.dag.modules.iter().cloned().collect();
+    let events = a.cluster.events.unwrap_or_else(|| "manager.jsonl".into());
+    let trace = a.cluster.trace;
+    let hello = run.hello;
+    match p {
+        1 => protocol1::manager(
+            a.listen,
+            a.workers,
+            modules,
+            events,
+            hello,
+            trace,
+            config::Supernodes::implicit(),
+        ),
+        2 => protocol2::manager(
+            a.listen,
+            a.workers,
+            modules,
+            events,
+            hello,
+            trace,
+            config::Supernodes::implicit(),
+        ),
+        _ => protocol3::manager(
+            a.listen,
+            a.workers,
+            modules,
+            events,
+            t,
+            hello,
+            trace,
+            config::Supernodes::implicit(),
         ),
     }
 }
 
-// ---- dlake: the user-facing API of theory/design.md --------------------------------------
-
-/// First argument after the subcommand, if it is not an option (`dlake profile PROJECT`).
-fn positional(args: &[String], i: usize) -> Option<String> {
-    args.get(i).cloned().filter(|a| !a.starts_with('-'))
+/// `distrilake worker`: protocols 1-3, one worker of a manager.
+fn worker_cmd(a: WorkerArgs) -> Result<()> {
+    let p = protocol(a.protocol)?;
+    ensure!(
+        a.node >= 2,
+        "worker indices are 2..N+1 (node 1 is the manager)"
+    );
+    if p == 1 {
+        ensure!(a.n.is_none_or(|n| n == 1), "protocol 1 has n = 1");
+    }
+    let n = a.n.unwrap_or(8);
+    let Run {
+        ws,
+        dag,
+        costs,
+        hello,
+    } = Run::load(&a.cluster)?;
+    let inputs = centralized::Inputs {
+        manager: a.manager,
+        node: a.node,
+        events: a.cluster.events,
+        dag,
+        ws,
+        hello,
+        trace: a.cluster.trace,
+    };
+    match p {
+        1 => protocol1::worker(inputs),
+        2 => protocol2::worker(inputs, n),
+        _ => protocol3::worker(inputs, n, costs),
+    }
 }
+
+/// `distrilake peer`: protocol 4, N workers in one full mesh.
+fn peer_cmd(a: PeerArgs) -> Result<()> {
+    ensure!(
+        (1..=a.peers.len()).contains(&a.node),
+        "--node must be in 1..={}",
+        a.peers.len()
+    );
+    let n = a.n.unwrap_or(8);
+    let Run {
+        ws,
+        dag,
+        costs,
+        hello,
+    } = Run::load(&a.cluster)?;
+    protocol4::run(
+        protocol4::Config {
+            node: a.node,
+            peers: a.peers,
+            supers: config::Supernodes::implicit(),
+            n,
+            costs,
+            events: a.cluster.events,
+            hello,
+            trace: a.cluster.trace,
+        },
+        dag,
+        ws,
+    )
+}
+
+// ---- dlake: the user-facing API of theory/design.md --------------------------------------
 
 struct Inputs {
     ws: workspace::Workspace,
@@ -316,13 +544,13 @@ struct Inputs {
 fn inputs(cfg: &config::Config) -> Result<Inputs> {
     let lean = cfg.lean.clone().unwrap_or_else(default_lean);
     let ws = workspace::Workspace::open(&cfg.project, &lean)?;
-    let dl = dlake::Dlake::load(&cfg.dlake, &ws.root)?;
+    let dl = dlake::Dlake::load(&cfg.dlake, &ws.src_root)?;
     let now = dlake::fingerprint(&ws.root, &ws.src_root, &ws.libs)?;
     if now != dl.fingerprint {
         let dag_mismatch = dl
             .dag()
             .ok()
-            .map(|d| dlake::dag_mismatch(&d, &ws.root, &ws.libs));
+            .map(|d| dlake::dag_mismatch(&d, &ws.src_root, &ws.libs));
         let detail = match dag_mismatch {
             Some(Ok(m)) if !m.is_empty() => format!("; DAG differs: {}", m.join(", ")),
             _ => String::new(),
@@ -355,15 +583,12 @@ fn inputs(cfg: &config::Config) -> Result<Inputs> {
     })
 }
 
-fn profile(args: &[String]) -> Result<()> {
-    let root = positional(args, 2)
-        .or_else(|| arg(args, "--root"))
-        .context(
-            "usage: dlake profile PROJECT [--out FILE] [--no-cost] [--jobs J] [--events E] \
-             [--resume-from FILE] [--no-resume]",
-        )?;
-    let root = PathBuf::from(root);
-    let out = arg(args, "--out").map(PathBuf::from).unwrap_or_else(|| {
+fn profile_cmd(a: ProfileArgs) -> Result<()> {
+    let root = a.project.or(a.root).context(
+        "usage: dlake profile PROJECT [--out FILE] [--no-cost] [--jobs J] [--events E] \
+         [--resume-from FILE] [--no-resume]",
+    )?;
+    let out = a.out.unwrap_or_else(|| {
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -374,26 +599,20 @@ fn profile(args: &[String]) -> Result<()> {
     });
     dlake::profile(dlake::Profile {
         root,
-        lean: arg(args, "--lean")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_lean),
-        costs: !flag(args, "--no-cost"),
-        jobs: arg(args, "--jobs")
-            .map(|j| j.parse())
-            .transpose()?
-            .unwrap_or(1),
-        events: arg(args, "--events"),
+        lean: a.lean.unwrap_or_else(default_lean),
+        costs: !a.no_cost,
+        jobs: a.jobs,
+        events: a.events,
         out,
-        resume: !flag(args, "--no-resume"),
-        resume_from: arg(args, "--resume-from").map(PathBuf::from),
+        resume: !a.no_resume,
+        resume_from: a.resume_from,
     })
 }
 
 /// `dlake check`: this node's inputs are self-consistent, and every node it must talk to agrees
 /// on the project, the DAG and w(v). It binds and connects exactly as `build` will.
-fn check(args: &[String]) -> Result<()> {
-    let path = positional(args, 2).context("usage: dlake check CONFIG.toml")?;
-    let cfg = config::Config::load(Path::new(&path))?;
+fn check(path: &Path) -> Result<()> {
+    let cfg = config::Config::load(path)?;
     let i = inputs(&cfg)?;
     let wait = std::time::Duration::from_secs(120);
     match cfg.protocol {
@@ -479,9 +698,8 @@ fn check(args: &[String]) -> Result<()> {
 
 /// `dlake build`: run the protocol of the config, then merge the traces so every node ends with
 /// the whole run's trace in `save_trace`.
-fn build(args: &[String]) -> Result<()> {
-    let path = positional(args, 2).context("usage: dlake build CONFIG.toml")?;
-    let cfg = config::Config::load(Path::new(&path))?;
+fn build(path: &Path) -> Result<()> {
+    let cfg = config::Config::load(path)?;
     let i = inputs(&cfg)?;
     if cfg.protocol >= 3 && !i.dl.has_costs {
         eprintln!(
@@ -538,7 +756,7 @@ fn build(args: &[String]) -> Result<()> {
                 w,
                 modules,
                 events,
-                Duration::from_secs_f64(cfg.t),
+                seconds(cfg.t)?,
                 hello.clone(),
                 trace.clone(),
                 supers.clone(),
@@ -597,4 +815,105 @@ fn build(args: &[String]) -> Result<()> {
         let _ = std::fs::remove_file(local);
     }
     Ok(())
+}
+
+// ---- tests: the command line of the tests/ scripts ----------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse `line` as if it were typed after `distrilake` (no argument of the tests has a space).
+    fn parse(line: &str) -> Result<Cmd, clap::Error> {
+        Cli::try_parse_from(std::iter::once("distrilake").chain(line.split_whitespace()))
+            .map(|c| c.cmd)
+    }
+
+    #[test]
+    fn cli_is_well_formed() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    /// Every shape of invocation in tests/e2e.sh and tests/dlake_e2e.sh.
+    #[test]
+    fn e2e_invocations_parse() {
+        parse("dag --root /p --out /d.json").unwrap();
+        parse("costs --root /p --dag /d.json --out /c.json --jobs 2 --events /e.jsonl --lean /l")
+            .unwrap();
+        parse(
+            "manager --protocol 3 --root /p --dag /d --costs /c --workers 4 \
+             --listen 127.0.0.1:23000 --events /e --t 0.05 --trace /t",
+        )
+        .unwrap();
+        match parse(
+            "worker --protocol 2 --root /p --dag /d --costs /c --node 2 \
+             --manager 127.0.0.1:23000 --lean /l --n 3 --events /e --trace /t",
+        )
+        .unwrap()
+        {
+            Cmd::Worker(w) => {
+                assert_eq!(w.protocol, 2);
+                assert_eq!(w.node, 2);
+                assert_eq!(w.n, Some(3));
+            }
+            _ => panic!("not a worker"),
+        }
+        match parse(
+            "peer --root /p --dag /d --node 1 --peers a:1,b:2,c:3 --n 3 --costs /c \
+             --lean /l --events /e --trace /t",
+        )
+        .unwrap()
+        {
+            Cmd::Peer(p) => {
+                assert_eq!(p.peers, ["a:1", "b:2", "c:3"]);
+                assert_eq!(p.n, Some(3));
+            }
+            _ => panic!("not a peer"),
+        }
+        parse("trace /out.jsonl /a.trace /b.trace").unwrap();
+        parse("profile /p --no-cost --out /toy.dlake").unwrap();
+        parse("profile --root /p --jobs 2").unwrap();
+        parse("check cfg.toml").unwrap();
+        parse("build cfg.toml").unwrap();
+    }
+
+    #[test]
+    fn defaults_are_preserved() {
+        match parse("manager --protocol 3 --root /p --dag /d --costs /c --workers 1").unwrap() {
+            Cmd::Manager(m) => {
+                assert_eq!(m.cluster.project.root, Path::new("/p"));
+                assert_eq!(m.listen, "0.0.0.0:8765");
+                assert!((m.t - 0.1).abs() < f64::EPSILON);
+            }
+            _ => panic!("not a manager"),
+        }
+        // protocol 1 with no --n: n defaults to 8 and is ignored, as before
+        parse("worker --protocol 1 --root /p --dag /d --costs /c --node 2 --manager m:1").unwrap();
+    }
+
+    #[test]
+    fn t_is_checked() {
+        // `--t -1` must reach the check (clap would otherwise read -1 as a flag)
+        match parse("manager --protocol 3 --root /p --dag /d --costs /c --workers 1 --t -1")
+            .unwrap()
+        {
+            Cmd::Manager(m) => assert_eq!(m.t, -1.0),
+            _ => panic!("not a manager"),
+        }
+        assert!(seconds(0.0).is_ok());
+        assert!(seconds(0.1).is_ok());
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = seconds(bad).unwrap_err();
+            assert!(format!("{e}").contains("--t"), "{e} does not mention --t");
+        }
+    }
+
+    #[test]
+    fn protocol_range_is_1_to_3() {
+        assert!(protocol(1).is_ok());
+        assert!(protocol(3).is_ok());
+        assert!(protocol(0).is_err());
+        assert!(protocol(4).is_err());
+    }
 }

@@ -3,7 +3,7 @@
 //! A `.dlake` file is what `dlake build` reads on every node: the project's DAG, w(v), and the
 //! fingerprint of the project those were made from. JSON:
 //!
-//!   {"version": 1,
+//!   {"version": 2,
 //!    "fingerprint": "…",            project + packages + toolchain, see `fingerprint`
 //!    "has_costs": true,             false when profiled with --no-cost (w(v) = 1)
 //!    "modules": {"A": ["A.B"], …},  the DAG: module -> its direct imports
@@ -11,18 +11,25 @@
 //!
 //! `dlake check` recomputes the fingerprint and refuses a `.dlake` made from a different
 //! project, so a stale DAG or stale w(v) cannot silently reach a build.
+//!
+//! The project fingerprint is blake3; version 1 files were fingerprinted with FNV-1a. An old
+//! `.dlake` is therefore no longer accepted (its fingerprint cannot match): that is intended,
+//! the hash change is a fingerprint change, and the version bump says so explicitly instead of
+//! failing later as an unexplained "different project".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use blake3::Hasher;
 use serde_json::{json, Value};
+use walkdir::WalkDir;
 
 use crate::costs;
 use crate::dag::Dag;
 use crate::workspace::Workspace;
 
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 pub struct Dlake {
     /// fingerprint of the project this file was made from
@@ -124,27 +131,12 @@ impl Dlake {
     }
 }
 
-/// Stable FNV-1a, the same function the DAG fingerprint uses, fed with a directory tree.
-struct Fnv(u64);
-
-impl Fnv {
-    fn new() -> Fnv {
-        Fnv(0xcbf29ce484222325)
-    }
-    fn add(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= b as u64;
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-    fn field(&mut self, name: &str, bytes: &[u8]) {
-        self.add(name.as_bytes());
-        self.add(&(bytes.len() as u64).to_le_bytes());
-        self.add(bytes);
-    }
-    fn hex(&self) -> String {
-        format!("{:016x}", self.0)
-    }
+/// One field of the fingerprint: the name, then the byte length, then the bytes, so that
+/// adjacent fields cannot run together.
+fn field(h: &mut Hasher, name: &str, bytes: &[u8]) {
+    h.update(name.as_bytes());
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
 }
 
 /// Fingerprint of everything a build depends on and that must therefore be identical on every
@@ -152,12 +144,12 @@ impl Fnv {
 /// (each package's manifest and toolchain, which pin what the package is). Paths are
 /// relative, so the same project fingerprint holds in a copy at a different absolute path.
 pub fn fingerprint(root: &Path, src_root: &Path, libs: &[String]) -> Result<String> {
-    let mut h = Fnv::new();
-    h.field("libs", libs.join(",").as_bytes());
+    let mut h = Hasher::new();
+    field(&mut h, "libs", libs.join(",").as_bytes());
     for name in ["lean-toolchain", "lakefile.toml", "lake-manifest.json"] {
         let p = root.join(name);
         if p.is_file() {
-            h.field(name, &std::fs::read(&p)?);
+            field(&mut h, name, &std::fs::read(&p)?);
         }
     }
     // the project's own Lean sources
@@ -172,7 +164,7 @@ pub fn fingerprint(root: &Path, src_root: &Path, libs: &[String]) -> Result<Stri
         let rel = p
             .strip_prefix(src_root)
             .context("source outside the project")?;
-        h.field(&rel.to_string_lossy(), &std::fs::read(p)?);
+        field(&mut h, &rel.to_string_lossy(), &std::fs::read(p)?);
     }
     // the dependency packages, by manifest (13 GB of oleans are identified by what produced them)
     let pkgs = root.join(".lake/packages");
@@ -183,28 +175,33 @@ pub fn fingerprint(root: &Path, src_root: &Path, libs: &[String]) -> Result<Stri
             .collect();
         names.sort();
         for name in names {
-            h.field(&format!("pkg/{name}"), b"");
+            field(&mut h, &format!("pkg/{name}"), b"");
             for f in ["lake-manifest.json", "lean-toolchain"] {
                 let p = pkgs.join(&name).join(f);
                 if p.is_file() {
-                    h.field(&format!("pkg/{name}/{f}"), &std::fs::read(p)?);
+                    field(&mut h, &format!("pkg/{name}/{f}"), &std::fs::read(p)?);
                 }
             }
         }
     }
-    Ok(h.hex())
+    Ok(h.finalize().to_hex().to_string())
 }
 
+/// Every regular file under `dir`, recursively; directories named `.lake` and `.git` are
+/// skipped (build output and VCS metadata are not inputs). Callers do not rely on the order.
 fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let p = e?.path();
-        if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == ".lake" || n == ".git") {
-                continue;
-            }
-            walk(&p, f)?;
-        } else {
-            f(&p);
+    let it = WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let skip = matches!(e.file_name().to_str(), Some(".lake") | Some(".git"));
+            // depth 0 is `dir` itself: the root is never skipped, as before
+            !(e.depth() > 0 && e.file_type().is_dir() && skip)
+        });
+    for entry in it {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        if entry.file_type().is_file() {
+            f(entry.path());
         }
     }
     Ok(())
@@ -344,6 +341,64 @@ mod tests {
         std::fs::create_dir_all(dir.join(".lake/packages/m")).unwrap();
         std::fs::write(dir.join(".lake/packages/m/lake-manifest.json"), "{}").unwrap();
         assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_fingerprints_identically_twice() {
+        let dir = std::env::temp_dir().join(format!("dl-fp-stable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = project(&dir);
+        let a = fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap();
+        let b = fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64, "blake3 hex");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_walker_skips_only_lake_and_git() {
+        let dir = std::env::temp_dir().join(format!("dl-fp-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = project(&dir);
+        let fp = fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap();
+        // .lake/build and .git hold no fingerprint input
+        std::fs::create_dir_all(dir.join(".lake/build")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".lake/build/junk.lean"), "").unwrap();
+        std::fs::write(dir.join(".git/x.lean"), "").unwrap();
+        assert_eq!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
+        // every other directory is walked, dot-named or not
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join(".hidden/y.lean"), "").unwrap();
+        assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_dlake_is_refused() {
+        let dir = std::env::temp_dir().join(format!("dl-dlake-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.dlake");
+        std::fs::write(&path, r#"{"version": 1}"#).unwrap();
+        let err = match Dlake::load(&path, &dir) {
+            Ok(_) => panic!("an old .dlake must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("unsupported .dlake version"), "{err}");
+        assert_eq!(
+            Dlake {
+                fingerprint: "x".into(),
+                has_costs: false,
+                deps: BTreeMap::new(),
+                costs: BTreeMap::new(),
+            }
+            .to_json()["version"],
+            VERSION
+        );
+        assert_eq!(VERSION, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

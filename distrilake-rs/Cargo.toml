@@ -13,8 +13,14 @@ edition = "2021"
 
 [workspace.dependencies]
 anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+indicatif = "0.17"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 toml = "0.8"
+walkdir = "2"
 dlake-core = { path = "crates/dlake-core" }
 dlake-net = { path = "crates/dlake-net" }
 dlake-protocols = { path = "crates/dlake-protocols" }

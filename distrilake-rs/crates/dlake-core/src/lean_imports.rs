@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 const SCRIPT: &str = r#"import Lean
 open Lean Elab System
@@ -38,16 +38,59 @@ def main (_args : List String) : IO Unit := do
   IO.println (Json.mkObj fields.toList).compress
 "#;
 
+/// How many `lean --run` processes: one per ~2000 files, capped by the machine and at 32.
+fn workers_for(n: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(1);
+    cpus.min(32).min(n.div_ceil(2000)).max(1)
+}
+
 /// The direct imports of each file, by project-relative path as given in `files`.
-/// A file whose header does not parse is absent from the result.
+/// A file whose header does not parse is absent from the result. Files are split over several
+/// `lean --run` processes (each compiles the script once), which is what makes a 200k-module
+/// project take seconds rather than minutes.
 pub fn imports(
     lean: &Path,
     root: &Path,
     files: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let dir = std::env::temp_dir().join(format!("dl-imports-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let script = dir.join("DumpImports.lean");
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let workers = workers_for(files.len());
+    if workers == 1 {
+        return batch(lean, root, files);
+    }
+    let per = files.len().div_ceil(workers);
+    let parts: Vec<&[String]> = files.chunks(per).collect();
+    let results: Vec<Result<BTreeMap<String, Vec<String>>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .map(|part| s.spawn(move || batch(lean, root, part)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow!("the import parser panicked")))
+            })
+            .collect()
+    });
+    let mut out = BTreeMap::new();
+    for r in results {
+        out.extend(r?);
+    }
+    Ok(out)
+}
+
+fn batch(lean: &Path, root: &Path, files: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+    // a unique directory per batch, removed by Drop on every path out of here, errors included
+    let dir = tempfile::Builder::new()
+        .prefix("dl-imports-")
+        .tempdir()
+        .context("creating a temp dir for the import parser")?;
+    let script = dir.path().join("DumpImports.lean");
     std::fs::write(&script, SCRIPT).with_context(|| format!("writing {}", script.display()))?;
     let run = || -> Result<std::process::Output> {
         let mut child = Command::new(lean)
@@ -70,9 +113,7 @@ pub fn imports(
         }
         Ok(child.wait_with_output()?)
     };
-    let out = run();
-    let _ = std::fs::remove_dir_all(&dir);
-    let out = out?;
+    let out = run()?;
     if !out.status.success() {
         bail!(
             "the Lean import parser failed: {}",
@@ -96,4 +137,41 @@ pub fn imports(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{batch, imports};
+    use std::path::Path;
+
+    /// The `dl-imports-*` entries of the system temp dir, to check that none is left behind.
+    fn import_dirs() -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("dl-imports-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn no_files_spawns_nothing() {
+        let out = imports(Path::new("/nonexistent/lean"), Path::new("."), &[]).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_failed_batch_removes_its_temp_dir() {
+        let before = import_dirs();
+        let files = vec!["A.lean".to_string()];
+        let err = batch(Path::new("/nonexistent/lean"), Path::new("."), &files).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("running /nonexistent/lean --run DumpImports.lean"),
+            "{msg}"
+        );
+        assert_eq!(import_dirs(), before, "the batch left a temp dir behind");
+    }
 }

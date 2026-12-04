@@ -13,13 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{LineWriter, Write};
+use std::io::{IsTerminal, LineWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
+use indicatif::{HumanDuration, ProgressBar, ProgressStyle};
 use serde_json::json;
 
 use crate::common::arrived;
@@ -75,6 +76,29 @@ pub struct Config {
     pub resume_key: Option<String>,
 }
 
+/// A bar with position/length, rate and ETA on a terminal. indicatif hides it when stderr is not
+/// a terminal, so `progress_line` is what a pipe gets instead.
+fn progress_bar(total: usize, done: usize) -> ProgressBar {
+    let bar = ProgressBar::new(total as u64);
+    bar.set_style(
+        ProgressStyle::with_template("[{bar:30}] {pos}/{len} ({percent}%) {per_sec} ETA {eta}")
+            .expect("valid progress template")
+            .progress_chars("##-"),
+    );
+    bar.set_position(done as u64);
+    bar
+}
+
+/// The non-terminal form: a plain line, roughly every 500 modules.
+fn progress_line(bar: &ProgressBar, done: usize, total: usize) {
+    let pct = 100.0 * done as f64 / total.max(1) as f64;
+    eprintln!(
+        "costs: {done}/{total} ({pct:.1}%) {:.1} modules/s, ETA {:#}",
+        bar.per_sec(),
+        HumanDuration(bar.eta())
+    );
+}
+
 /// One measured module, as written to the resume/events file.
 fn row(m: &str, c: &Compiled, u: u64, k: u64, start: f64) -> String {
     json!({"m": m, "rc": c.rc, "start": start, "seconds": c.seconds, "instr_u": u, "instr_k": k})
@@ -127,6 +151,27 @@ fn plan<'a>(dag: &'a Dag, have: &BTreeSet<String>) -> (BTreeMap<&'a str, usize>,
         .cloned()
         .collect();
     (missing, ready)
+}
+
+/// Write COSTS.json through a temp file next to it, then rename it into place: a reader never
+/// sees a half-written file, and an interrupted write leaves no `.tmp` behind.
+fn write_costs(out: &Path, costs: &BTreeMap<String, u64>) -> Result<()> {
+    let json = serde_json::to_string_pretty(costs)?;
+    let dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".dlake-costs-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temp file in {}", dir.display()))?;
+    let tmp_path = tmp.path().to_path_buf();
+    tmp.write_all(format!("{json}\n").as_bytes())
+        .with_context(|| format!("writing {}", tmp_path.display()))?;
+    tmp.persist(out)
+        .with_context(|| format!("renaming {} to {}", tmp_path.display(), out.display()))?;
+    Ok(())
 }
 
 /// Measure every module of `dag` and write COSTS.json to `cfg.out`. A module starts as soon as
@@ -245,6 +290,9 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         }
     };
 
+    let tty = std::io::stderr().is_terminal();
+    let progress = progress_bar(total, have.len());
+    let mut next_line = 500;
     let (mut missing, mut ready) = plan(dag, &have);
     let (tx, rx) = mpsc::channel::<(String, f64, Result<(Compiled, u64, u64)>)>();
     let mut running = 0;
@@ -281,15 +329,15 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         }
         ensure!(u + k > 0, "{m}: perf reported no instructions");
         costs.insert(m.clone(), u + k);
-        eprintln!(
-            "costs: [{}/{}]{m}: {:.1} s, {:.2} G instructions",
-            costs.len(),
-            total,
-            c.seconds,
-            (u + k) as f64 / 1e9
-        );
+        let done = costs.len();
+        progress.set_position(done as u64);
+        if !tty && (done >= next_line || done == total) {
+            next_line = done + 500;
+            progress_line(&progress, done, total);
+        }
         ready.extend(arrived(&m, dag, &mut have, &mut missing));
     }
+    progress.finish();
     ensure!(
         costs.len() == total,
         "measured {} of {} modules",
@@ -297,10 +345,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         total
     );
     if let Some(out) = &cfg.out {
-        let json = serde_json::to_string_pretty(&costs)?;
-        let tmp = format!("{out}.tmp");
-        std::fs::write(&tmp, json + "\n").with_context(|| format!("writing {tmp}"))?;
-        std::fs::rename(&tmp, out).with_context(|| format!("renaming {tmp} to {out}"))?;
+        write_costs(Path::new(out), &costs)?;
     }
     if let Some(path) = &cfg.resume {
         let _ = std::fs::remove_file(path); // complete: the journal is no longer needed
@@ -324,10 +369,16 @@ mod resume_tests {
     use super::*;
 
     #[test]
+    fn the_progress_bar_has_the_length_and_position_it_is_given() {
+        let bar = progress_bar(10, 3);
+        assert_eq!(bar.length(), Some(10));
+        assert_eq!(bar.position(), 3);
+    }
+
+    #[test]
     fn rows_ignore_the_header_and_a_truncated_last_line() {
-        let d = std::env::temp_dir().join(format!("dl-resume-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join("j.jsonl");
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("j.jsonl");
         std::fs::write(
             &p,
             "{\"dlake_resume\":1,\"key\":\"k\",\"modules\":2}\n\
@@ -339,7 +390,25 @@ mod resume_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["m"], "A");
         assert_eq!(key_of(&p).as_deref(), Some("k"));
-        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn costs_are_written_to_the_output_path_and_no_temp_file_is_left() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("COSTS.json");
+        std::fs::write(&out, "stale").unwrap();
+        let costs: BTreeMap<String, u64> = [("A".to_string(), 7), ("B.C".to_string(), 11)]
+            .into_iter()
+            .collect();
+        write_costs(&out, &costs).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<BTreeMap<String, u64>>(&text).unwrap(),
+            costs
+        );
+        // the file was renamed into place: the directory holds the result and nothing else
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]

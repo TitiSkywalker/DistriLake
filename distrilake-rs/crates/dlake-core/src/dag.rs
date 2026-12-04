@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
+use walkdir::WalkDir;
 
 pub struct Dag {
     pub modules: Vec<String>,
@@ -254,23 +255,18 @@ impl Dag {
     }
 }
 
-/// FNV-1a 64-bit, hex: a stable fingerprint (not a security hash) to catch mismatched inputs.
+/// blake3, hex: a stable fingerprint to catch mismatched inputs.
 pub fn fingerprint(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
+    blake3::hash(bytes).to_hex().to_string()
 }
 
+/// Every regular file under `dir`, recursively. Symlinks, directories and other special files
+/// are not yielded; callers do not rely on the order. Errors carry the path walkdir tried.
 fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
-        if p.is_dir() {
-            walk(&p, f)?;
-        } else {
-            f(&p);
+    for entry in WalkDir::new(dir).sort_by_file_name() {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            f(entry.path());
         }
     }
     Ok(())
@@ -278,6 +274,8 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn header_stops_at_first_command() {
         let src = "/- doc\n -/\nmodule\n\npublic import A.B\nimport all C\n-- c\nimport D\nopen X\nimport E\n";
@@ -330,6 +328,57 @@ mod tests {
         deps.insert("A".to_string(), vec!["B".to_string()]);
         deps.insert("B".to_string(), vec!["A".to_string()]);
         assert!(Dag::new(deps).is_err());
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use crate::dag::{fingerprint, Dag};
+
+    #[test]
+    fn fingerprint_is_blake3_hex() {
+        assert_eq!(
+            fingerprint(b"abc"),
+            blake3::hash(b"abc").to_hex().to_string()
+        );
+        assert_eq!(fingerprint(b"").len(), 64);
+        assert_ne!(fingerprint(b"a"), fingerprint(b"b"));
+    }
+
+    #[test]
+    fn every_regular_lean_file_is_a_module_at_any_depth() {
+        let d = std::env::temp_dir().join(format!("dl-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("P/Sub/Deep")).unwrap();
+        std::fs::create_dir_all(d.join("P/.lake")).unwrap();
+        std::fs::create_dir_all(d.join("P/.git")).unwrap();
+        std::fs::write(d.join("P.lean"), "").unwrap();
+        std::fs::write(d.join("P/A.lean"), "").unwrap();
+        std::fs::write(d.join("P/Sub/B.lean"), "").unwrap();
+        std::fs::write(d.join("P/Sub/Deep/C.lean"), "").unwrap();
+        // the DAG walker does not skip work directories: they are just nested modules here
+        std::fs::write(d.join("P/.lake/Gen.lean"), "").unwrap();
+        std::fs::write(d.join("P/.git/Hook.lean"), "").unwrap();
+        std::fs::write(d.join("P/notes.txt"), "").unwrap();
+        // only regular files are modules
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("P/A.lean"), d.join("P/Link.lean")).unwrap();
+        let dag = Dag::from_sources(&d, &["P".to_string()], None).unwrap();
+        assert_eq!(
+            dag.modules,
+            vec![
+                "P",
+                "P..git.Hook",
+                "P..lake.Gen",
+                "P.A",
+                "P.Sub.B",
+                "P.Sub.Deep.C",
+            ]
+        );
+        // the same tree fingerprints the same way twice
+        let again = Dag::from_sources(&d, &["P".to_string()], None).unwrap();
+        assert_eq!(dag.fingerprint(), again.fingerprint());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
