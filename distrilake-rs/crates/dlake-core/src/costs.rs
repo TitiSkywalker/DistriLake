@@ -100,9 +100,18 @@ fn progress_line(bar: &ProgressBar, done: usize, total: usize) {
 }
 
 /// One measured module, as written to the resume/events file.
-fn row(m: &str, c: &Compiled, u: u64, k: u64, start: f64) -> String {
-    json!({"m": m, "rc": c.rc, "start": start, "seconds": c.seconds, "instr_u": u, "instr_k": k})
-        .to_string()
+fn row(m: &str, c: &Compiled, u: u64, k: u64, start: f64, h: &str) -> String {
+    json!({"m": m, "rc": c.rc, "start": start, "seconds": c.seconds, "instr_u": u,
+           "instr_k": k, "h": h})
+    .to_string()
+}
+
+/// A measurement stays valid only while this module's source and the compiler settings do:
+/// its own key, so a fix to one file costs that file, not the whole checkpoint.
+fn module_key(ws: &Workspace, m: &str) -> Option<String> {
+    let mut bytes = std::fs::read(ws.source(m)).ok()?;
+    bytes.extend_from_slice(ws.settings().as_bytes());
+    Some(crate::dag::fingerprint(&bytes))
 }
 
 /// Read rows from an events or resume file, ignoring a header and any truncated last line.
@@ -192,20 +201,32 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
     // what an earlier, interrupted run already measured
     let mut resumed: BTreeMap<String, (u64, u64, f64)> = BTreeMap::new();
     if let Some(path) = &cfg.resume {
-        if path.exists() {
-            if let (Some(want), Some(have)) = (&cfg.resume_key, key_of(path)) {
-                if *want != have {
-                    eprintln!(
-                        "costs: {} is for other inputs, starting fresh",
-                        path.display()
-                    );
-                    std::fs::remove_file(path)?;
-                }
-            }
+        // the global key only warns now: each row is verified against its own module
+        let same_inputs = match (&cfg.resume_key, key_of(path)) {
+            (Some(want), Some(have)) => *want == have,
+            (None, _) => true,
+            _ => false,
+        };
+        if path.exists() && !same_inputs {
+            eprintln!(
+                "costs: {} was written for other inputs; keeping the modules whose source and \
+                 settings still match",
+                path.display()
+            );
         }
         if path.exists() {
             for v in read_rows(path)? {
                 if v["rc"].as_i64() == Some(0) {
+                    // rows from before per-module keys carry no hash: trust them only when
+                    // the whole project fingerprint still matches
+                    let known = v["m"].as_str().unwrap_or_default().to_string();
+                    let fresh = match v["h"].as_str() {
+                        Some(h) => module_key(&ws, &known).as_deref() == Some(h),
+                        None => same_inputs,
+                    };
+                    if !fresh {
+                        continue;
+                    }
                     let (u, k) = (
                         v["instr_u"].as_u64().unwrap_or(0),
                         v["instr_k"].as_u64().unwrap_or(0),
@@ -313,7 +334,8 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         let (m, start, c) = rx.recv().context("compile thread lost")?;
         running -= 1;
         let (c, u, k) = c.with_context(|| format!("compiling {m}"))?;
-        let line = row(&m, &c, u, k, start);
+        let key = module_key(&ws, &m).unwrap_or_default();
+        let line = row(&m, &c, u, k, start, &key);
         if let Some(ev) = events.as_mut() {
             let _ = writeln!(ev, "{line}");
         }

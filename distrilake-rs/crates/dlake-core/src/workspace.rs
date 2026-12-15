@@ -1,4 +1,4 @@
-//! A worker's view of the Lean project: where sources and outputs live, how to call `lean`.
+//! A node's view of the Lean project: where sources and outputs live, how to call `lean`.
 //!
 //! Outputs follow Lake's layout, so a finished workspace is a normal Lake build directory:
 //!   <root>/.lake/build/lib/lean/A/B.olean (+ .olean.private / .olean.server), .ilean
@@ -117,6 +117,24 @@ impl Workspace {
         module.replace('.', "/")
     }
 
+    /// Everything besides a module's own source that changes what compiling it measures.
+    pub fn settings(&self) -> String {
+        let mut s = String::new();
+        for lib in &self.specs {
+            s.push_str(&lib.name);
+            s.push('=');
+            s.push_str(&lib.options.join(","));
+            s.push(';');
+        }
+        s.push_str(&self.more_args.join(","));
+        // the toolchain decides how the same source elaborates
+        s.push_str(&self.lean.to_string_lossy());
+        if let Ok(t) = std::fs::read_to_string(self.root.join("lean-toolchain")) {
+            s.push_str(t.trim());
+        }
+        s
+    }
+
     pub fn source(&self, module: &str) -> PathBuf {
         self.src_root.join(format!("{}.lean", Self::rel(module)))
     }
@@ -203,16 +221,11 @@ impl Workspace {
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
-        let files = [
-            olean.clone(),
-            olean.with_extension("olean.private"),
-            olean.with_extension("olean.server"),
-            ilean,
-            c,
-        ]
-        .into_iter()
-        .filter(|f| f.exists())
-        .collect();
+        // Only the olean travels: an importer loads its dependencies' oleans (recursively)
+        // and needs neither the .ilean (editor metadata) nor the .c (codegen output). The
+        // .olean.private/.server companions are lake artifacts that `lean -c` does not
+        // produce here, so filtering them out keeps the bundle identical for dlake builds.
+        let files = [olean.clone()].into_iter().filter(|f| f.exists()).collect();
         Ok(Compiled {
             rc,
             log,
