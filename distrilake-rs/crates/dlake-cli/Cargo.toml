@@ -2,6 +2,7 @@
 name = "dlake-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "DistriLake command line (binary: distrilake)"
 
 [[bin]]

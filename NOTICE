@@ -1,0 +1,6 @@
+DistriLake
+Copyright 2026 Guchan Li
+
+The precomputed .dlake files under benchmarks/ are derived from
+NavierStokesAndEuler and Fermat's Last Theorem, both licensed under
+the Apache License, Version 2.0.

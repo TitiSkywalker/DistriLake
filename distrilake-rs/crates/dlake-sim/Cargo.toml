@@ -2,6 +2,7 @@
 name = "dlake-sim"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Load-balancing simulator of the DistriLake protocols: one core per module"
 
 [[bin]]
