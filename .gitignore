@@ -1,5 +1,12 @@
 work/
+local/
 target/
 results/
 .vscode/
 __pycache__/
+
+# image build contexts: scripts default to local/flt-build/; these guard old root paths
+/.flt-image*/
+/.flt-data/
+/.ns-r3/
+/.podman/

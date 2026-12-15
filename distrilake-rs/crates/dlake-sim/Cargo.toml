@@ -1,0 +1,13 @@
+[package]
+name = "dlake-sim"
+version.workspace = true
+edition.workspace = true
+description = "Load-balancing simulator of the DistriLake protocols: one core per module"
+
+[[bin]]
+name = "dlake-sim"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true

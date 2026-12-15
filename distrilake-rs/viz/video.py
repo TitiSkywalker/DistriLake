@@ -8,8 +8,12 @@ worker -> store, downloads store -> worker, as squares of the same byte scale.
 Every event sits at its logged time; flights take FLIGHT build-seconds on screen
 (the real transfers took milliseconds and would be invisible).
 
-Transfers are drawn worker -> store -> worker. Protocols 1-3: the store is the manager. Protocol 4
-has no store; there the square stands for the network between peers.
+Centralized historical traces have a store (the manager): flights are drawn
+worker -> store -> worker. The P2P protocol has no store: a builder broadcasts each bundle
+directly, so those flights run builder -> peer network -> receiver and the store panel
+becomes the peer network. A zero-byte
+transfer is a supernode notice (the bytes are already on a shared disk): nothing moves and it is
+counted separately.
 
 usage: video.py TRACE.jsonl OUT.mp4 [--speed 10] [--fps 30] [--start 0]
 """
@@ -47,6 +51,7 @@ FLIGHT = 3.0  # build-seconds a transfer is drawn in flight
 CACHE_X, CACHE_W, CACHE_H = 330, 1130, 76
 ROW_Y0, ROW_DY = 178, 104
 STORE_X, STORE_Y, STORE_W = 1580, 300, 300
+NET_X = 1700  # the vertical bus every peer-to-peer flight passes through
 
 
 def rgb(h):
@@ -64,30 +69,64 @@ CELL = 2  # px per cell side; every chunk is its compiling worker's exact colour
 
 
 class Area:
-    """A byte-proportional fill area made of CELLxCELL cells, filled column-major in
-    arrival order; a chunk is a contiguous run of ceil(bytes / bpc) cells."""
+    """A fill area made of cell x cell squares, filled column-major in arrival order. The area
+    is proportional to the run: bytes when the trace has sizes (`bpc` bytes per cell), otherwise
+    artifact count (`units` cells per artifact, chosen so a full cache fills the whole area)."""
 
-    def __init__(self, x, y, w, h, bpc):
+    def __init__(self, x, y, w, h, bpc, cell=CELL, units=1.0):
         self.x, self.y, self.w, self.h, self.bpc = x, y, w, h, bpc
-        self.rows = h // CELL
+        self.cell = cell
+        self.units = units  # cells per artifact when the trace has no sizes
+        self.rows = h // cell
         self.img = np.zeros((h, w, 3), np.uint8)
         self.img[:] = PANEL
-        self.filled = 0
+        self.filled = 0  # cells drawn
+        self.exact = 0.0  # cells owed, kept fractional so a count-based fill ends exactly full
+        self.items = 0  # artifacts received
         self.bytes = 0
 
-    def add(self, nbytes, color):
-        n = cells(nbytes, self.bpc)
+    def add(self, amount, color):
+        # `amount` is bytes when bpc > 0, or 1 per artifact when the run has no sizes
+        if self.bpc > 0:
+            self.exact += amount / self.bpc
+        else:
+            self.exact += self.units * amount
+            self.items += 1
+        n = int(self.exact + 1e-9)
+        if n <= self.filled:
+            return
         c = np.array(color, np.uint8)
-        cap = self.rows * (self.w // CELL)
-        for i in range(self.filled, min(self.filled + n, cap)):
+        cap = self.rows * (self.w // self.cell)
+        for i in range(self.filled, min(n, cap)):
             r, col = i % self.rows, i // self.rows
-            self.img[r * CELL : r * CELL + CELL, col * CELL : col * CELL + CELL] = c
-        self.filled += n
-        self.bytes += nbytes
+            x, y = col * self.cell, r * self.cell
+            self.img[y : y + self.cell, x : x + self.cell] = c
+        self.filled = min(n, cap)
+        self.bytes += amount if self.bpc > 0 else 0
 
 
-def cells(nbytes, bpc):
-    return max(1, math.ceil(nbytes / bpc))
+def polyline_upto(path, u):
+    """The points of `path` from its start to fraction `u`, for drawing the trail."""
+    lens = [math.dist(a, b) for a, b in zip(path, path[1:])]
+    total = sum(lens)
+    if total == 0.0:
+        return list(path[:1])
+    left = u * total
+    pts = [path[0]]
+    for a, b, d in zip(path, path[1:], lens):
+        if left >= d:
+            pts.append(b)
+            left -= d
+        else:
+            f = left / d if d else 0.0
+            pts.append((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f))
+            break
+    return pts
+
+
+def dim(c, f=0.55):
+    """A colour faded towards the surface, for the trail behind a flight."""
+    return tuple(int(v * f + SURFACE[i] * (1 - f)) for i, v in enumerate(c))
 
 
 def load(path):
@@ -127,54 +166,104 @@ def main():
     a = ap.parse_args()
 
     nodes, claim, put, gets, run = load(a.events)
+    p2p = run.get("protocol") in (4, "p2p")
     nslots = max((run.get("slots") or {"": 8}).values())
     if a.title is None:
+        role = "peers" if p2p else "workers"
         a.title = (f"DistriLake protocol {run.get('protocol', '?')}: {len(put):,} modules "
-                   f"on {len(nodes)} workers x {nslots} slots")
+                   f"on {len(nodes)} {role} x {nslots} slots")
     colors = {n: rgb(SERIES[i % len(SERIES)]) for i, n in enumerate(nodes)}
     total_bytes = sum(e["bytes"] for e in put.values())
     total_mods = len(put)
-    # bytes per cell: the largest value at which every worker's full cache still fits
-    capacity = (CACHE_H // CELL) * (CACHE_W // CELL)
-    bpp = total_bytes / capacity
-    while sum(cells(p["bytes"], bpp) for p in put.values()) > capacity:
-        bpp *= 1.01
-    store_cols = STORE_W // CELL
-    store_h = CELL * math.ceil(
-        sum(cells(p["bytes"], bpp) for p in put.values()) / store_cols
-    )
+    # A run without sizes (a simulated trace) is drawn by count: one cell per artifact, and a
+    # finer cell so the whole project still fits in one cache row.
+    cell = CELL if total_bytes > 0 else 1
+    capacity = (CACHE_H // cell) * (CACHE_W // cell)
+    # bytes per cell: a node that ends with every module fills its whole area exactly
+    # (a small artifact contributes a fraction of a cell, as in a proportional area plot)
+    bpp = total_bytes / capacity if total_bytes > 0 else 0.0
+    # count mode: a node that ends with every module must fill its whole area
+    cache_units = capacity / total_mods if total_mods else 1.0
+    store_cols = STORE_W // cell
+    store_h = cell * math.ceil(total_mods / store_cols)
+    store_capacity = (store_h // cell) * store_cols
+    store_units = store_capacity / total_mods if total_mods else 1.0
     caches = {
-        n: Area(CACHE_X, ROW_Y0 + i * ROW_DY + 18, CACHE_W, CACHE_H, bpp)
+        n: Area(CACHE_X, ROW_Y0 + i * ROW_DY + 18, CACHE_W, CACHE_H, bpp, cell, cache_units)
         for i, n in enumerate(nodes)
     }
-    store = Area(STORE_X, STORE_Y, STORE_W, store_h, bpp)
-    store.rows = store_h // CELL
+    # centralized historical traces have a store (the manager); P2P has none
+    store = (
+        None
+        if p2p
+        else Area(STORE_X, STORE_Y, STORE_W, store_h, bpp, cell, store_units)
+    )
+    if store is not None:
+        store.rows = store_h // cell
     busy = slots_for(claim, put, nodes, nslots)
     end_t = max([e["t"] for e in put.values()] + [e["t"] for e in gets]) + FLIGHT + 2
 
-    # arrivals into an area: (time, area, bytes, colour); flights: (t0, t1, from, to, bytes, colour)
-    arrivals, flights = [], []
+    # arrivals into an area: (time, area, bytes, colour); flights: (t0, t1, path, bytes, colour)
+    arrivals, flights, notices = [], [], []
     row_mid = {n: ROW_Y0 + i * ROW_DY + 18 + CACHE_H // 2 for i, n in enumerate(nodes)}
     out_pt = {n: (CACHE_X + CACHE_W + 12, row_mid[n]) for n in nodes}
     store_pt = (STORE_X - 10, STORE_Y + store_h // 2)
     for m, p in put.items():
         n, c = p["node"], colors[p["node"]]
-        arrivals.append((p["t"] - FLIGHT, caches[n], p["bytes"], c))  # compile finished
-        arrivals.append((p["t"], store, p["bytes"], c))
-        flights.append((p["t"] - FLIGHT, p["t"], out_pt[n], store_pt, p["bytes"], c))
+        # bytes when the trace has sizes, otherwise one artifact
+        amount = p["bytes"] if total_bytes > 0 else 1
+        # b(v) is the builder's from the moment its compile finished (in P2P, the put time)
+        arrivals.append((p.get("t_up0", p["t"]), caches[n], amount, c))
+        if store is not None:
+            # and leaves for the manager's store at the upload
+            arrivals.append((p["t"], store, amount, c))
+            # the upload leaves the build node: its link starts at the node's edge
+            flights.append(
+                (p["t"] - FLIGHT, p["t"], [out_pt[n], store_pt], p["bytes"], c, False)
+            )
     for g in gets:
-        c = colors[put[g["m"]]["node"]]
-        arrivals.append((g["t"] + FLIGHT, caches[g["node"]], g["bytes"], c))
-        flights.append(
-            (g["t"], g["t"] + FLIGHT, store_pt, out_pt[g["node"]], g["bytes"], c)
-        )
+        builder, to = put[g["m"]]["node"], g["node"]
+        c = colors[builder]
+        # a notice carries no bytes (0) but the module is the builder's artifact, so it fills
+        # the receiver's cache at the artifact's size
+        size = put[g["m"]]["bytes"] if total_bytes > 0 else 1
+        shared = bool(g.get("shared"))
+        if shared:
+            # a supernode notice: the bytes are on a disk the receiver shares, so it holds the
+            # module from now on, but nothing is transferred. The cache fills when the marker
+            # lands, as for a transfer.
+            notices.append((g["t"], to))
+            arrivals.append((g["t"] + FLIGHT, caches[to], size, c))
+        else:
+            arrivals.append((g["t"] + FLIGHT, caches[to], size, c))
+        if p2p:
+            path = [
+                out_pt[builder],
+                (NET_X, row_mid[builder]),
+                (NET_X, row_mid[to]),
+                out_pt[to],
+            ]
+        else:
+            path = [store_pt, out_pt[to]]
+        flights.append((g["t"], g["t"] + FLIGHT, path, amount, c, shared))
     arrivals.sort(key=lambda x: x[0])
-    built_at = sorted(p["t"] for p in put.values())
-    stats = {n: {"built": 0, "fetched": 0} for n in nodes}
-    events_for_stats = sorted(
-        [(p["t"] - FLIGHT, p["node"], "built") for p in put.values()]
-        + [(g["t"] + FLIGHT, g["node"], "fetched") for g in gets]
+    flights.sort(key=lambda f: f[0])
+    built_at = sorted(p.get("t_up0", p["t"]) for p in put.values())
+    stats = {n: {"built": 0, "fetched": 0, "shared": 0, "sent": 0} for n in nodes}
+    # "sent" is a bundle leaving its builder: one upload per module for centralized traces,
+    # one copy per receiving peer for P2P
+    sent = (
+        [(g["t"], put[g["m"]]["node"]) for g in gets if not g.get("shared")]
+        if p2p
+        else [(p["t"], p["node"]) for p in put.values()]
     )
+    events_for_stats = sorted(
+        [(p.get("t_up0", p["t"]), p["node"], "built") for p in put.values()]
+        + [(g["t"] + FLIGHT, g["node"], "fetched") for g in gets if not g.get("shared")]
+        + [(t, n, "shared") for t, n in notices]
+        + [(t, n, "sent") for t, n in sent]
+    )
+    total_shared = len(notices)
 
     f_title, f_big, f_mid, f_small = font(34, True), font(26, True), font(20), font(16)
     ffmpeg = subprocess.Popen(
@@ -206,7 +295,8 @@ def main():
         stdin=subprocess.PIPE,
     )
 
-    ai = si = 0
+    ai = si = fi = 0
+    active = []  # flights with t0 <= t < t1, kept across frames: a scan per frame is O(all)
     frames = int((end_t - a.start) * a.fps / a.speed)
     for f in range(frames + a.fps * 2):
         t = min(a.start + f * a.speed / a.fps, end_t)
@@ -217,10 +307,16 @@ def main():
         while si < len(events_for_stats) and events_for_stats[si][0] <= t:
             stats[events_for_stats[si][1]][events_for_stats[si][2]] += 1
             si += 1
+        while fi < len(flights) and flights[fi][0] <= t:
+            active.append(flights[fi])
+            fi += 1
+        if active:
+            active = [fl for fl in active if fl[1] > t]
 
         frame = np.zeros((H, W, 3), np.uint8)
         frame[:] = SURFACE
-        for area in [*caches.values(), store]:
+        areas = [*caches.values()] + ([store] if store is not None else [])
+        for area in areas:
             frame[area.y : area.y + area.h, area.x : area.x + area.w] = area.img
         im = Image.fromarray(frame)
         d = ImageDraw.Draw(im)
@@ -241,10 +337,13 @@ def main():
             font=f_big,
             fill=INK,
         )
-        d.text((40, 132), f"t = {t:6.1f} s wall", font=f_mid, fill=INK2)
+        when = "simulated" if run.get("simulated") else "wall"
+        d.text((40, 132), f"t = {t:6.1f} s {when}", font=f_mid, fill=INK2)
+        unit = "bytes" if bpp > 0 else "artifacts"
         d.text(
             (CACHE_X, 132),
-            "Each worker's Lake cache (area = bytes; colour = worker that compiled the chunk)",
+            f"Each worker's Lake cache (area = {unit}; "
+            f"colour = worker that compiled the chunk)",
             font=f_small,
             fill=MUTED,
         )
@@ -264,41 +363,89 @@ def main():
                     (x0, y0, x0 + pitch - 6, y0 + 28), 4, fill=c if k in running else PANEL
                 )
             st = stats[n]
+            shared = f"   shared {st['shared']:,}" if total_shared else ""
+            held = (
+                f"{caches[n].bytes / 1e9:4.2f} GB"
+                if bpp > 0
+                else f"{caches[n].items:,} chunks"
+            )
             d.text(
                 (CACHE_X, y),
-                f"{caches[n].bytes / 1e9:4.2f} GB   built {st['built']:,}   "
-                f"fetched {st['fetched']:,}",
+                f"{held}   built {st['built']:,}   sent {st['sent']:,}   "
+                f"fetched {st['fetched']:,}{shared}",
                 font=f_small,
                 fill=INK2,
             )
 
-        # store
-        d.text((STORE_X, STORE_Y - 70), "Store", font=f_big, fill=INK)
-        d.text(
-            (STORE_X, STORE_Y - 34),
-            f"{store.bytes / 1e9:4.2f} GB  ·  {done:,} artifacts",
-            font=f_small,
-            fill=INK2,
+        if store is not None:
+            d.text((STORE_X, STORE_Y - 70), "Store", font=f_big, fill=INK)
+            held = (
+                f"{store.bytes / 1e9:4.2f} GB" if bpp > 0 else f"{store.items:,} chunks"
+            )
+            d.text(
+                (STORE_X, STORE_Y - 34),
+                f"{held}  ·  {done:,} artifacts",
+                font=f_small,
+                fill=INK2,
+            )
+        else:
+            # P2P: no store. The bus is where bundles cross between peers; a bundle's route
+            # lights up while it is in flight. The label stays top right, clear of the rows
+            # and of the footer.
+            ys = [row_mid[n] for n in nodes]
+            if len(nodes) > 1:
+                d.line((NET_X, min(ys), NET_X, max(ys)), fill=PANEL, width=3)
+            d.text((STORE_X, 20), "Peer network", font=f_big, fill=INK)
+            d.text(
+                (STORE_X, 56),
+                f"no store  ·  {len(gets) - total_shared:,} transfers",
+                font=f_small,
+                fill=INK2,
+            )
+
+        # links only: while a bundle is in flight its whole route is lit dimly and the part
+        # already travelled is drawn in the sender's colour. There is no marker of any kind,
+        # so nothing can look like a block or leave the panel.
+        for t0, t1, path, b, c, shared in active:
+            u = (t - t0) / (t1 - t0)
+            u = u * u * (3 - 2 * u)
+            if len(path) > 1:
+                d.line(path, fill=dim(c, 0.35 if not shared else 0.22), width=1)
+            trail = polyline_upto(path, u)
+            if len(trail) > 1:
+                # a notice moves no bytes: the same link, drawn thin
+                d.line(trail, fill=c if not shared else dim(c, 0.8),
+                       width=2 if not shared else 1)
+
+        route = (
+            "Each bundle flies from its builder to every other peer; there is no store. "
+            "A lit link is a bundle in flight, brightest where it has got to."
+            if p2p
+            else "Uploads fly worker -> store (the manager), downloads store -> worker. "
+            "A lit link is a transfer in flight."
         )
-
-        # flights
-        for t0, t1, (x0, y0), (x1, y1), b, c in flights:
-            if t0 <= t < t1:
-                u = (t - t0) / (t1 - t0)
-                u = u * u * (3 - 2 * u)
-                side = max(3.0, CELL * math.sqrt(b / bpp))
-                x, yy = x0 + (x1 - x0) * u, y0 + (y1 - y0) * u
-                d.rectangle(
-                    (x - side / 2, yy - side / 2, x + side / 2, yy + side / 2),
-                    fill=c,
-                    outline=SURFACE,
-                )
-
+        shared_note = (
+            "  A thin lit link is a supernode notice: the bytes were already on the "
+            "receiver's disk, so its cache fills without a transfer."
+            if total_shared
+            else ""
+        )
+        area_note = (
+            f"Area: proportional to artifact count (this trace has no bundle sizes; "
+            f"a full cache fills the whole row)."
+            if bpp <= 0
+            else f"Area: one {cell}px cell = {bpp / 1e3:.0f} KB (proportional; a full cache fills the whole row)."
+        )
         d.text(
-            (40, H - 44),
-            f"Area: one {CELL}px cell = {bpp / 1e3:.0f} KB (an artifact takes at least one cell).  Events at their logged times; video runs {a.speed:g}x; "
-            f"in-flight squares are drawn for {FLIGHT:g} s (real transfers took milliseconds).  "
-            f"Before t = {a.start:g} s Lake was loading the workspace.",
+            (40, H - 68),
+            f"{area_note}  Events at their logged times; video runs {a.speed:g}x; a link stays "
+            f"lit for {FLIGHT:g} s (real transfers took milliseconds).",
+            font=f_small,
+            fill=MUTED,
+        )
+        d.text(
+            (40, H - 42),
+            f"{route}{shared_note}  Before t = {a.start:g} s Lake was loading the workspace.",
             font=f_small,
             fill=MUTED,
         )
@@ -306,7 +453,9 @@ def main():
     ffmpeg.stdin.close()
     ffmpeg.wait()
     print(
-        f"{a.out}: {frames + a.fps * 2} frames, {total_bytes / 1e9:.2f} GB, {len(gets)} downloads"
+        f"{a.out}: {frames + a.fps * 2} frames, {total_bytes / 1e9:.2f} GB, "
+        f"{len(gets) - total_shared} transfers"
+        + (f", {total_shared} shared-disk notices" if total_shared else "")
     )
 
 

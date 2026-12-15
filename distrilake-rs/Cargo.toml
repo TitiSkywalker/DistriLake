@@ -5,6 +5,7 @@ members = [
     "crates/dlake-net",
     "crates/dlake-protocols",
     "crates/dlake-cli",
+    "crates/dlake-sim",
 ]
 
 [workspace.package]
