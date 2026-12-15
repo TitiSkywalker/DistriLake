@@ -1,0 +1,123 @@
+# One DistriLake P2P (protocol v4) build on Kubernetes.
+#
+# Render the placeholders first (scripts/render.sh) and apply the result. The Job is
+# indexed: pod i (0-based) is peer i+1. This namespace has no Services, ConfigMaps or
+# Secrets, so peers find each other through files on the shared PVC: every pod writes its
+# pod IP to <stage>/rendezvous/<name>/addr-<peer> and waits until all __PEERS__ exist.
+#
+# The dataset must already be on the PVC, produced by k8s/migrate.yaml:
+#   __DATA_DIR__/sources.tar     project tree without .lake/packages
+#   __DATA_DIR__/packages.tar    .lake/packages with its build output
+#   __DATA_DIR__/project.dlake   the DAG (dlake profile --no-cost plus the costs)
+#
+# The tars are unpacked into each pod's local scratch. packages must end up as a real
+# directory, not a symlink: the .dlake fingerprint hashes every .lean file under the
+# project, packages included, so a symlinked tree is rejected as "a different project".
+apiVersion: batch/v1
+kind: Job
+metadata: {name: __NAME__, namespace: __NAMESPACE__}
+spec:
+  completionMode: Indexed
+  completions: __PEERS__
+  parallelism: __PEERS__
+  backoffLimit: 0
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      annotations:
+        # The cluster autoscaler (GOATScaler) reclaims nodes whose utilisation is low.
+        # These annotations keep the nodes under running peers from being scaled away
+        # mid-build; they do not protect against the cloud provider reclaiming spot
+        # instances, nor against kubelet evicting a pod for disk or memory pressure.
+        goatscaler.kubernetes.io/safe-to-evict: "false"
+        goatscaler.io/safe-to-evict: "false"
+    spec:
+      restartPolicy: Never
+      nodeSelector: {nodepool: __NODEPOOL__}
+      # One peer per node. A peer keeps every module's artifacts (bundles are broadcast to
+      # all peers), so its scratch grows to tens of GiB; two peers on one node trip the
+      # kubelet's ephemeral-storage eviction threshold late in the build.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                job-name: __NAME__
+            topologyKey: kubernetes.io/hostname
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      initContainers:
+        - name: rendezvous
+          image: __IMAGE__
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+              I=$((JOB_COMPLETION_INDEX + 1)); D=/stage/rendezvous/__NAME__
+              mkdir -p "$D"; echo "$POD_IP" > "$D/addr-$I"
+              dl=$(( $(date +%s) + 1800 ))
+              while [ "$(ls "$D"/addr-* 2>/dev/null | wc -l)" -lt __PEERS__ ]; do
+                [ "$(date +%s)" -gt "$dl" ] && { echo TIMEOUT; exit 1; }; sleep 2
+              done
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources: {requests: {cpu: "100m", memory: 128Mi}, limits: {cpu: "500m", memory: 256Mi}}
+          volumeMounts: [{name: stage, mountPath: /stage}]
+        - name: localize
+          image: __IMAGE__
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              I=$((JOB_COMPLETION_INDEX + 1)); L=/stage/logs/__NAME__
+              mkdir -p "$L"; exec > >(tee "$L/localize-n$I.log") 2>&1
+              T0=$(date +%s)
+              mkdir -p /scratch/project /scratch/project/.lake/packages
+              tar -C /scratch/project -xf __DATA_DIR__/sources.tar
+              tar -C /scratch/project/.lake/packages --strip-components=1 -xf __DATA_DIR__/packages.tar
+              echo "localize done in $(( $(date +%s) - T0 ))s; lean files=$(find /scratch/project -name '*.lean' | wc -l)"
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources: {requests: {cpu: "2", memory: 8Gi}, limits: {cpu: "4", memory: 8Gi}}
+          volumeMounts: [{name: stage, mountPath: /stage}, {name: scratch, mountPath: /scratch}]
+      containers:
+        - name: peer
+          image: __IMAGE__
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              I=$((JOB_COMPLETION_INDEX + 1)); D=/stage/rendezvous/__NAME__; L=/stage/logs/__NAME__
+              mkdir -p "$L" /stage/traces/__NAME__; exec > >(tee "$L/n$I.log") 2>&1
+              echo ready > "$D/ready-$I"
+              dl2=$(( $(date +%s) + 3600 ))
+              while [ "$(ls "$D"/ready-* 2>/dev/null | wc -l)" -lt __PEERS__ ]; do
+                [ "$(date +%s)" -gt "$dl2" ] && { echo "PEER TIMEOUT"; exit 1; }; sleep 2
+              done
+              ADDRS=$(for i in $(seq 1 __PEERS__); do printf '"%s:8765"\n' "$(cat $D/addr-$i)"; done | paste -sd,)
+              cat > /tmp/config.toml <<CFG
+              protocol = "v4"
+              id = $I
+              n = __SLOTS__
+              worker_addr = [$ADDRS]
+              lean_project = "/scratch/project"
+              lean_dag = "__DATA_DIR__/project.dlake"
+              save_trace = "/stage/traces/__NAME__/n$I.jsonl"
+              secret_key = "__SECRET_KEY__"
+              CFG
+              echo "== build start $(date -Is) =="
+              START=$(date +%s)
+              dlake build /tmp/config.toml || echo "build stopped with $?"
+              echo "== build end $(date -Is) elapsed=$(( $(date +%s) - START ))s =="
+          env: [{name: HOME, value: /tmp}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          # The scheduler needs to see the scratch footprint: a peer stages ~8 GiB of
+          # sources and packages and writes ~50 GiB of artifacts over the run.
+          resources:
+            requests: {cpu: "4", memory: "64Gi", ephemeral-storage: "__EPHEMERAL_REQ__"}
+            limits: {cpu: "8", memory: "64Gi", ephemeral-storage: "__EPHEMERAL_LIM__"}
+          volumeMounts: [{name: stage, mountPath: /stage}, {name: scratch, mountPath: /scratch}]
+      volumes:
+        - name: stage
+          persistentVolumeClaim: {claimName: __PVC__}
+        - name: scratch
+          emptyDir: {sizeLimit: __SCRATCH__}

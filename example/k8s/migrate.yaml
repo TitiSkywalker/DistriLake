@@ -1,0 +1,39 @@
+# Copy a project from the data image onto the shared PVC as the three files the run Job
+# unpacks: sources.tar, packages.tar and project.dlake.
+#
+# The data image is built by scripts/build-data-image.sh: the project tree (without its own
+# .lake/build) and its .lake/packages live at /opt/flt/project, the DAG at
+# /opt/flt/project.dlake. Building the tars in the cluster avoids pushing gigabytes over the
+# network path from the machine that holds the project.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: __NAME__, namespace: __NAMESPACE__}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: migrate
+          image: __IMAGE__
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              mkdir -p __DATA_DIR__
+              echo "== sources $(date -Is)"
+              tar -C /opt/flt/project --exclude=./.lake/packages -cf __DATA_DIR__/sources.tar .
+              echo "== packages $(date -Is)"
+              tar -C /opt/flt/project/.lake -cf __DATA_DIR__/packages.tar packages
+              cp /opt/flt/project.dlake __DATA_DIR__/project.dlake
+              ls -l __DATA_DIR__/
+              echo MIGRATE_OK
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources: {requests: {cpu: "4", memory: 8Gi}, limits: {cpu: "8", memory: 16Gi}}
+          volumeMounts: [{name: stage, mountPath: /stage}]
+      volumes:
+        - name: stage
+          persistentVolumeClaim: {claimName: __PVC__}

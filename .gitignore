@@ -10,3 +10,6 @@ __pycache__/
 /.flt-data/
 /.ns-r3/
 /.podman/
+
+# example build scratch
+example/.build/
