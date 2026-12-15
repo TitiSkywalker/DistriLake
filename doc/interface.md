@@ -37,7 +37,7 @@ lean_dag = "/path/to/project.dlake"
 save_trace = "/path/to/.dtrace"     # after the build, the merged trace of the run
 ```
 
-An unknown key is an error, including the keys (`protocol`, `manager_addr`, `workers`, `listen`, `t`) of the archived centralized protocols.
+An unknown key is an error, including the keys (`protocol`, `manager_addr`, `workers`, `listen`, `t`) of the earlier centralized protocols.
 
 Each node must start with the identical Lean project and DAG. DistriLake will test the connectivity of the network and the consistency of each peer's Lean project. Run the following command on all nodes:
 

@@ -1,6 +1,0 @@
-name = "toy"
-defaultTargets = ["Toy"]
-
-[[lean_lib]]
-name = "Toy"
-leanOptions = { autoImplicit = false }

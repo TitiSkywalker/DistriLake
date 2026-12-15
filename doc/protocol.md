@@ -11,7 +11,7 @@ Lean's compiler `lean` can compile module `v` given `b(u)` for every module `u` 
 
 The DAG itself can be parsed from the `import` header of each module. If we have a full build or profile beforehand, then the costs `w(v)` and `s(v)` are known.
 
-Earlier centralized protocols (the manager-and-worker designs called v1, v2 and v3) are no longer part of the system. Their implementation and a description of their rules are kept in [`../archive/centralized-v1-v3/ARCHIVE.md`](../archive/centralized-v1-v3/ARCHIVE.md).
+Earlier centralized protocols (the manager-and-worker designs called v1, v2 and v3) are no longer part of the system.
 
 ## The P2P protocol: Distributed Weighted Scheduling
 Every peer can communicate with every other peer over the network. Each peer has `n` slots for running jobs plus open requests and maintains its own workload `sum(w(v))`. At most one of those slots may be an open request (`q = 1`). Whenever it has no open request and wants to compile module `v`, it broadcasts a request to all other peers with its `sum(w(v))` attached. While that request is open, it starts no further request of its own. A module `v` is ready on a peer once it holds `b(u)` for every import `u` of `v`; ready modules wait in a local FIFO.
