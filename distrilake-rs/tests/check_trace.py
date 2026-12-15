@@ -1,15 +1,15 @@
 """Check a merged trace (`distrilake trace`) against what the visualizers assume.
 
-usage: check_trace.py TRACE.jsonl MODULES PARADIGM WORKERS
+usage: check_trace.py TRACE.jsonl MODULES WORKERS
 
 The renderers (viz/timeline.py, viz/video.py) take one claim and one put per module, every put
-on its claim's node, and one get per (module, worker other than the builder).
+on its claim's node, and one get per (module, peer other than the builder).
 """
 import json
 import sys
 from collections import Counter
 
-path, nmods, protocol, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+path, nmods, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 ev = [json.loads(line) for line in open(path)]
 
 run = [e for e in ev if e["ev"] == "run"]
@@ -19,7 +19,7 @@ assert run["t"] == 0, "the run line must sit at t = 0"
 nodes = set(run["nodes"])
 assert len(nodes) == workers == len(run["slots"]), f"{len(nodes)} nodes, {len(run['slots'])} slots, want {workers}"
 assert run["modules"] == nmods, f"{run['modules']} modules in the run line, want {nmods}"
-assert run["protocol"] == protocol, f"protocol {run['protocol']}, want {protocol}"
+assert run["protocol"] == "p2p", f"protocol {run['protocol']}, want p2p"
 
 claims = {e["m"]: e for e in ev if e["ev"] == "claim"}
 puts = {e["m"]: e for e in ev if e["ev"] == "put"}
@@ -51,4 +51,4 @@ ts = [e["t"] for e in ev]
 assert ts == sorted(ts), "the trace is not sorted by time"
 assert any(e["ev"] == "finish" for e in ev), "no finish record"
 print(f"trace {path}: {nmods} modules, {len(gets)} transfers, run sorted over {workers} nodes, "
-      f"protocol {protocol}")
+      "protocol p2p")

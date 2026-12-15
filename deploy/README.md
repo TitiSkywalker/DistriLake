@@ -3,6 +3,7 @@
 Nine LXD VMs: k3s server on `store` (`distrilake/role=manager`, 10.209.224.63),
 agents on `n1`–`n8` (`distrilake/role=worker`). Project pods run in namespace `distrilake`.
 Setting up the environment and running a build are separate steps (theory/design.md).
+The `manager`/`worker` labels are k3s infrastructure roles; the build itself is P2P.
 
 ## Setup
 
@@ -40,37 +41,41 @@ It checks the `.dlake` (one positive cost per module) and ships the same bytes t
 node, so the hello fingerprints agree. Sources are tens of MB; the 13 GB of prebuilt
 dependency packages are linked once per node, not copied per run.
 
-**3. Start the run** — `deploy/scripts/run.sh RUN PROTOCOL WORKERS [--n J] [--t T] [--keep]`
-(PROTOCOL 1–4; WORKERS is the number of workers, or of peers for v4):
+**3. Start the run** — `deploy/scripts/run.sh RUN PEERS [--n J] [--keep]`:
 
 Each pod copies the staged project into its scratch space, writes its `config.toml`
-(protocol, id, addresses, `lean_project`, `lean_dag`, `save_trace`) and runs
+(id, addresses, `lean_project`, `lean_dag`, `save_trace`) and runs
 `dlake build config.toml`. The merged trace of the whole run ends up on every node, and
 `run.sh` collects it into `results/k8s/<RUN>/` (the directory is recreated per run).
 
-Protocols v1–v4. v4 (`run-v4.yaml`) has no manager: an Indexed Job with a headless Service
-and `subdomain` gives each peer the name `dl-<RUN>-peers-i.dl-<RUN>`, which is what every
-`worker_addr` entry is, so peers dial each other directly.
+The active protocol is P2P (`run-p2p.yaml`): an Indexed Job with a headless Service and
+`subdomain` gives each peer the name `dl-<RUN>-peers-i.dl-<RUN>`, which is what every
+`worker_addr` entry is, so peers dial each other directly. There is no manager Job or manager
+Service.
 
-Node indices: v1–v3 workers are `id = JOB_COMPLETION_INDEX + 2` (2..N+1); v4 peers are
-`id = JOB_COMPLETION_INDEX + 1` (1..N).
+Node indices: peers are `id = JOB_COMPLETION_INDEX + 1` (1..N).
 
-**Predict first.** `theory/sim.py` runs the same `.dlake` through the protocol model with no
-timing at all, so its numbers are reproducible on a shared machine:
+**Predict first.** `dlake-sim` runs the same `.dlake` through the load-balancing model. It
+still models the historical protocols 1–3 for comparison; `--protocol 4` is the P2P model.
+It assumes one core per module and no network cost, so the only thing it measures is how a
+protocol spreads work over nodes — the deterministic curve to check a few real runs against:
 
 ```bash
-python3 theory/sim.py PROJECT.dlake --protocol 1 --workers 8 --sweep 1,2,4,8
-python3 theory/sim.py --config config.toml          # protocol/workers/n/t from a real config
-python3 theory/sim.py PROJECT.dlake --protocol 4 --workers 8 --sizes run.jsonl --trace plan.jsonl
+cargo build --release -p dlake-sim
+target/release/dlake-sim PROJECT.dlake --protocol 4 --pods 8 --slots 4
+target/release/dlake-sim PROJECT.dlake --protocol 4 --slots 4 --sweep 2,4,8,16,32
+target/release/dlake-sim PROJECT.dlake --protocol 2 --pods 8 --slots 2 --per-node
 ```
 
-`--sizes` takes bundle sizes from a previous run's events, `--trace` writes the plan in the
-visualizer's merged format. Use it as the deterministic curve and check a few points against
-real runs.
+The report line gives makespan in work units, busy cores, slot utilisation and the load
+spread over nodes (`imbal` = max node load / mean, `cv` = coefficient of variation).
 
 ## Measurements
 
-Workers use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
+Peer pods use the static CPU manager with `reserved-cpus=0`: a pod with integer CPU
 requests equal to limits gets exclusive cores 1–7. Build runs no longer record
 instructions, so the image needs no `perf`; only `dlake profile` does, on the machine
 that measures `w(v)`. Bandwidth is not capped (`B` in protocol.md is unenforced).
+
+The former centralized manager/worker protocols and their manager Job template are archived
+in [`../archive/centralized-v1-v3/ARCHIVE.md`](../archive/centralized-v1-v3/ARCHIVE.md).

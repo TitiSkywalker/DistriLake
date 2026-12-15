@@ -1,7 +1,7 @@
-# One DistriLake build with protocol v4: N peers, no manager (theory/protocol.md V4).
+# One DistriLake P2P build: N peers, no manager (theory/protocol.md).
 # Rendered and applied by deploy/scripts/run.sh; the ${...} are filled in there.
 #
-# V4 needs every peer's address before anyone starts, in index order, and each peer binds its
+# P2P needs every peer's address before anyone starts, in index order, and each peer binds its
 # own entry. An Indexed Job with a headless Service gives exactly that: pod i (0-based) gets
 # the hostname dl-${RUN}-peers-i and the DNS name dl-${RUN}-peers-i.dl-${RUN}, so
 #   id = i + 1,  worker_addr = [dl-${RUN}-peers-0.dl-${RUN}:8765, ..., ...-(N-1).dl-${RUN}:8765]
@@ -67,11 +67,10 @@ spec:
             - |
               set -e
               cp -a /srv/distrilake/${RUN}/project /scratch/project
-              I=$((JOB_COMPLETION_INDEX + 1))      # v4 peers are 1..N
+              I=$((JOB_COMPLETION_INDEX + 1))      # peers are 1..N
               ADDRS=$(for i in $(seq 0 $((${WORKERS} - 1))); do
                 printf '"dl-${RUN}-peers-%s.dl-${RUN}:8765"\n' $i; done | paste -sd,)
               cat > /scratch/config.toml <<EOF
-              protocol = "v4"
               id = $I
               worker_addr = [$ADDRS]
               lean_project = "/scratch/project"

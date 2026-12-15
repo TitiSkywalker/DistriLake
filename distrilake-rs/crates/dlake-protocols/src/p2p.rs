@@ -1,14 +1,16 @@
-//! Protocol 4: Distributed Weighted Scheduling (theory/protocol.md). No manager; all of
+//! The P2P protocol: Distributed Weighted Scheduling (theory/protocol.md). No manager; all of
 //! this protocol is in this file.
 //!
 //! N workers, indices 1..N, fully connected (worker i dials every j < i). Each worker:
 //! * tracks the bundles it holds; v is ready once it holds b(u) for every import u of v;
 //!   ready modules wait in a local FIFO;
-//! * when it has a ready module v and its running jobs plus open requests number fewer than
-//!   `n`, and v's round hasn't started, it broadcasts request(v, sum(w)) and opens a request;
-//! * when it receives the first message about v from another worker and hasn't sent its own,
-//!   it answers once: request(v, sum(w)) if v is ready here and it has a free place
-//!   (running + open < n), otherwise give-up;
+//! * it has `n` slots for (running jobs + open requests), but at most `q = 1` active request:
+//!   when it has no active request, it broadcasts request(v, sum(w)) for its next ready
+//!   module while running jobs plus open requests number fewer than `n`;
+//! * while it has an active request it answers every other module's round with give-up, even
+//!   if it is ready and has a free place. Only when it has no active request does it answer
+//!   the first message about v with a request (if v is ready here and running + open < n),
+//!   or otherwise give-up;
 //! * when it holds one message per worker for v (its own included), it decides: the request
 //!   with the least attached sum(w) wins, ties to the smaller index. Every worker applies the
 //!   same rule to the same messages, so all agree. The winner builds v at once; every other
@@ -22,9 +24,8 @@
 //!
 //! Only peers 1..N presenting the same DAG, costs and token join the mesh (proto.rs hello).
 //! The doc assumes no worker fails; a silent worker blocks every round it hasn't answered.
-//! Not fixed by the doc: if every worker gives up on v (possible when no one has a free place
-//! at that moment), the round decides nothing; v is then requested again by the first worker
-//! that has it ready and a free place (a new round for v). A worker exits once it holds every
+//! With q = 1 a round cannot be all give-ups: whoever starts it has requested v, so the
+//! all-give-up branch in `try_decide` is only defensive. A worker exits once it holds every
 //! module and has announced that to every peer, and every peer has announced the same.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -61,7 +62,7 @@ pub struct Config {
     pub supers: Supernodes,
 }
 
-/// The messages workers exchange in protocol 4. `workload: None` is a give-up; it is
+/// The messages peers exchange. `workload: None` is a give-up; it is
 /// serialized as `null`, as the previous `json!` did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -80,6 +81,15 @@ pub enum PeerMsg {
         m: String,
     },
     Complete,
+}
+
+/// Active (open) requests one worker may hold: `q = 1`, independent of its `n` compile slots.
+const MAX_OPEN_REQUESTS: usize = 1;
+
+/// May this worker open another active request? It needs a free compile slot and no active
+/// request of its own; its `n` slots still bound running jobs plus open requests.
+fn may_open_request(open: usize, running: usize, n: usize) -> bool {
+    open < MAX_OPEN_REQUESTS && open + running < n
 }
 
 enum Msg {
@@ -166,7 +176,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let ws = Arc::new(ws);
     let mut trace = Trace::open(cfg.trace.as_deref(), me)?;
     trace.write(
-        json!({"ev": "run", "role": "peer", "protocol": 4, "n": cfg.n,
+        json!({"ev": "run", "role": "peer", "protocol": "p2p", "n": cfg.n,
                        "workers": n_peers, "modules": dag.modules.len()}),
     );
     let mut events = cfg
@@ -203,7 +213,8 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         .filter(|(_, k)| **k == 0)
         .map(|(m, _)| m.to_string())
         .collect();
-    let mut open: BTreeSet<String> = BTreeSet::new(); // my open requests
+    // my open requests (at most MAX_OPEN_REQUESTS)
+    let mut open: BTreeSet<String> = BTreeSet::new();
     let mut running: BTreeMap<String, u64> = BTreeMap::new(); // my running jobs -> w(v)
                                                               // rounds per (module, attempt) -> votes; the current attempt per module
     let mut rounds: BTreeMap<(String, u64), Round> = BTreeMap::new();
@@ -216,11 +227,6 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let total = dag.modules.len();
 
     // shared helpers as closures over explicit state, so borrows stay simple
-    macro_rules! free {
-        () => {
-            open.len() + running.len() < cfg.n
-        };
-    }
     macro_rules! workload {
         () => {
             running.values().sum::<u64>()
@@ -234,9 +240,9 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     }
 
     loop {
-        // 1. start rounds for my ready modules while I have a free place
+        // 1. start a round for my next ready module if I have a free place and no active request
         let mut deferred = VecDeque::new();
-        while free!() {
+        while may_open_request(open.len(), running.len(), cfg.n) {
             let Some(m) = queue.pop_front() else { break };
             if have.contains(&m) || decided.contains_key(&m) || open.contains(&m) {
                 continue; // nothing to do for m here
@@ -332,9 +338,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     bail!("peer {from} voted twice in round {round} of {m}");
                 }
                 if !r.votes.contains_key(&me) {
-                    // my one message for this round: compete or give up
+                    // my one message for this round: compete if I have no active request, have
+                    // a free place and hold m's imports; otherwise give up. While I wait on my
+                    // own request, every other round gets a give-up.
                     let ready = missing.get(m.as_str()) == Some(&0) && !have.contains(&m);
-                    let mine = if ready && free!() {
+                    let mine = if ready && may_open_request(open.len(), running.len(), cfg.n) {
                         Some(workload!())
                     } else {
                         None
@@ -623,12 +631,23 @@ mod tests {
     }
 
     #[test]
-    fn other_protocols_messages_are_refused() {
+    fn foreign_messages_are_refused() {
         for op in ["build", "refuse", "request", "done", "finish"] {
             assert!(
                 serde_json::from_value::<PeerMsg>(json!({"op": op, "m": "A"})).is_err(),
                 "{op}"
             );
         }
+    }
+
+    #[test]
+    fn n_slots_but_one_active_request() {
+        // A free slot is not enough while one request is already unresolved.
+        assert!(may_open_request(0, 0, 4));
+        assert!(!may_open_request(1, 0, 4));
+        // The n slots still bound running jobs plus the active request.
+        assert!(may_open_request(0, 3, 4));
+        assert!(!may_open_request(0, 4, 4));
+        assert!(!may_open_request(1, 3, 4));
     }
 }

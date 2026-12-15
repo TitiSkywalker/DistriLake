@@ -7,14 +7,7 @@
 //! same w(v)); `token` is the optional shared secret (--token / DISTRILAKE_TOKEN). The token is
 //! sent in clear: it keeps stray or misconfigured processes out, it is not encryption.
 //!
-//! Protocols 1-3, worker <-> manager:
-//!   worker  -> manager  {"op":"request","m":v[,"workload":W]}  worker holds every bundle v imports
-//!   manager -> worker   {"op":"build","m":v}                 v is assigned to this worker
-//!   manager -> worker   {"op":"refuse","m":v}                v is assigned to another worker
-//!   worker  -> manager  {"op":"done","m":v,"rc","instr_u","instr_k","seconds","log"} + b(v)
-//!   manager -> worker   {"op":"bundle","m":v} + b(v)         pushed to every other worker
-//!   manager -> worker   {"op":"finish","ok":bool}            every module is built (or one failed)
-//! Protocol 4, worker <-> worker: see protocol4.rs (vote, bundle, complete).
+//! P2P, peer <-> peer: see p2p.rs (vote, bundle, ready, complete).
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
 //! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every
@@ -85,7 +78,7 @@ pub struct Hello {
     pub dag: String,
     pub costs: Option<String>,
     /// fingerprint of the whole project (`dlake::fingerprint`). A node that sends one requires
-    /// the same one; the legacy `worker`/`peer` links send none and are not compared.
+    /// the same one; the legacy `peer` command sends none and is not compared.
     pub project: Option<String>,
     /// the supernode partition (`config::Supernodes::fingerprint`): nodes that disagree on who
     /// shares a disk must not build together. Optional for the legacy subcommands.

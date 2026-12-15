@@ -114,7 +114,7 @@ impl Dlake {
                 src.display()
             );
         }
-        // the set, not its size: a missing cost would otherwise surface only on a worker
+        // the set, not its size: a missing cost would otherwise surface only on a node
         for m in &dag.modules {
             ensure!(
                 costs.contains_key(m),

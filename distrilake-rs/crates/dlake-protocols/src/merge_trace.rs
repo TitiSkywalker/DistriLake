@@ -4,23 +4,21 @@
 //! those records over the same addressing the build used, so every node writes the merged
 //! trace to `save_trace`:
 //!
-//! * v1-v3: each worker sends its records to the manager; the manager merges them with its own
-//!   and sends the result back to every worker.
-//! * v4: every peer sends its records to every other peer and merges the N-1 answers.
+//! Every peer sends its records to every other peer and merges the N-1 answers.
 //!
 //! The exchange has its own first message (`"op":"trace"`, carrying node, input fingerprints
 //! and token) instead of the build's hello, so a late merge connection can never be mistaken
 //! for a build link. A node that has died is an error: the run is fail-fast, and a partial
 //! merge would be silently wrong.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,16 +30,7 @@ const WAIT: Duration = Duration::from_secs(300);
 /// How long a connection may take to present its trace message.
 const HELLO: Duration = Duration::from_secs(30);
 
-pub enum Role {
-    /// v1-v3, node 1: listen and collect from `workers` workers
-    Manager { listen: String, workers: usize },
-    /// v1-v3, node 2..N+1
-    Worker { manager: String, id: usize },
-    /// v4: every node, all addresses in index order (own entry = bind address)
-    Peer { addrs: Vec<String>, id: usize },
-}
-
-/// The two messages of the trace exchange. `records` is a list of JSON values: these are the
+/// The message of the trace exchange. `records` is a list of JSON values: these are the
 /// nodes' own trace lines, deliberately unstructured.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -57,10 +46,6 @@ enum TraceWire {
         supernodes: Option<String>,
         #[serde(default)]
         token: Option<String>,
-        #[serde(default)]
-        records: Vec<Value>,
-    },
-    TraceAll {
         #[serde(default)]
         records: Vec<Value>,
     },
@@ -88,10 +73,7 @@ fn check_msg(msg: TraceWire, hello: &Hello) -> Result<(usize, Vec<Value>)> {
         supernodes,
         token,
         records,
-    } = msg
-    else {
-        bail!("expected a trace message");
-    };
+    } = msg;
     ensure!(token == hello.token, "node {node}: wrong or missing token");
     ensure!(dag == hello.dag, "node {node} has a different DAG");
     ensure!(costs == hello.costs, "node {node} has different costs w(v)");
@@ -110,103 +92,56 @@ fn check_msg(msg: TraceWire, hello: &Hello) -> Result<(usize, Vec<Value>)> {
     Ok((node, records))
 }
 
-/// The records of a reply: a `trace` from a peer, a `trace-all` from a manager.
-fn records_of(msg: TraceWire) -> Vec<Value> {
-    match msg {
-        TraceWire::Trace { records, .. } | TraceWire::TraceAll { records } => records,
-    }
-}
-
-pub fn run(role: Role, hello: Hello, local: &Path, out: Option<&Path>) -> Result<()> {
+pub fn run(
+    addrs: &[String],
+    id: usize,
+    hello: Hello,
+    local: &Path,
+    out: Option<&Path>,
+) -> Result<()> {
     let mine = read(local)?;
-    let merged = match role {
-        Role::Worker { manager, id } => retry(|| {
-            let s = connect(&manager)?;
+    ensure!(
+        id >= 1 && id <= addrs.len(),
+        "peer id {id} of {} addresses",
+        addrs.len()
+    );
+    let listener = TcpListener::bind(&addrs[id - 1])
+        .with_context(|| format!("trace merge: bind {}", addrs[id - 1]))?;
+    let mut all = mine.clone();
+    for j in 1..id {
+        let mut theirs = retry(|| {
+            let s = connect(&addrs[j - 1])?;
             let (mut r, mut w) = split(s);
             send(&mut w, &trace_msg(id, &hello, &mine), None)?;
-            Ok(records_of(recv_msg::<TraceWire>(&mut r)?))
+            let TraceWire::Trace { records, .. } = recv_msg::<TraceWire>(&mut r)?;
+            Ok(records)
         })
-        .with_context(|| {
-            format!("trace merge: exchanging records with the manager at {manager}")
-        })?,
-        Role::Manager { listen, workers } => {
-            let listener = TcpListener::bind(&listen)
-                .with_context(|| format!("trace merge: bind {listen}"))?;
-            let mut seen: BTreeMap<usize, (Vec<Value>, Writer)> = BTreeMap::new();
-            while seen.len() < workers {
-                let (node, recs, (_r, w)) = accept_trace(&listener, &hello, WAIT, &mut |node| {
-                    ensure!(
-                        (2..=workers + 1).contains(&node),
-                        "node {node} outside 2..={}",
-                        workers + 1
-                    );
-                    ensure!(!seen.contains_key(&node), "node {node} connected twice");
-                    Ok(())
-                })?;
-                seen.insert(node, (recs, w));
-            }
-            let mut all = mine.clone();
-            for (recs, _) in seen.values() {
-                all.extend(recs.iter().cloned());
-            }
-            sort(&mut all);
-            for (node, (_, w)) in seen.iter_mut() {
-                send(
-                    w,
-                    &TraceWire::TraceAll {
-                        records: all.clone(),
-                    },
-                    None,
-                )
-                .with_context(|| format!("trace merge: sending the merged trace to node {node}"))?;
-            }
-            all
-        }
-        Role::Peer { addrs, id } => {
+        .with_context(|| format!("trace merge: exchanging records with peer {j}"))?;
+        all.append(&mut theirs);
+    }
+    let mut admitted = BTreeSet::new();
+    let mut accepted: Vec<(usize, Vec<Value>, Writer)> = Vec::new();
+    while admitted.len() < addrs.len() - id {
+        let (node, recs, (_r, w)) = accept_trace(&listener, &hello, WAIT, &mut |node| {
             ensure!(
-                id >= 1 && id <= addrs.len(),
-                "peer id {id} of {} addresses",
+                (id + 1..=addrs.len()).contains(&node),
+                "node {node} outside {}..={}",
+                id + 1,
                 addrs.len()
             );
-            let listener = TcpListener::bind(&addrs[id - 1])
-                .with_context(|| format!("trace merge: bind {}", addrs[id - 1]))?;
-            let mut all = mine.clone();
-            for j in 1..id {
-                let mut theirs = retry(|| {
-                    let s = connect(&addrs[j - 1])?;
-                    let (mut r, mut w) = split(s);
-                    send(&mut w, &trace_msg(id, &hello, &mine), None)?;
-                    Ok(records_of(recv_msg::<TraceWire>(&mut r)?))
-                })
-                .with_context(|| format!("trace merge: exchanging records with peer {j}"))?;
-                all.append(&mut theirs);
-            }
-            let mut admitted = BTreeSet::new();
-            let mut accepted: Vec<(usize, Vec<Value>, Writer)> = Vec::new();
-            while admitted.len() < addrs.len() - id {
-                let (node, recs, (_r, w)) = accept_trace(&listener, &hello, WAIT, &mut |node| {
-                    ensure!(
-                        (id + 1..=addrs.len()).contains(&node),
-                        "node {node} outside {}..={}",
-                        id + 1,
-                        addrs.len()
-                    );
-                    ensure!(admitted.insert(node), "node {node} connected twice");
-                    Ok(())
-                })?;
-                accepted.push((node, recs, w));
-            }
-            for (_, recs, mut w) in accepted {
-                all.extend(recs);
-                send(&mut w, &trace_msg(id, &hello, &mine), None)?;
-            }
-            sort(&mut all);
-            all
-        }
-    };
+            ensure!(admitted.insert(node), "node {node} connected twice");
+            Ok(())
+        })?;
+        accepted.push((node, recs, w));
+    }
+    for (_, recs, mut w) in accepted {
+        all.extend(recs);
+        send(&mut w, &trace_msg(id, &hello, &mine), None)?;
+    }
+    sort(&mut all);
     if let Some(p) = out {
-        write(p, &merged)?;
-        eprintln!("trace: {} records -> {}", merged.len(), p.display());
+        write(p, &all)?;
+        eprintln!("trace: {} records -> {}", all.len(), p.display());
     }
     Ok(())
 }
@@ -356,12 +291,6 @@ mod tests {
         assert_eq!(v["op"], "trace");
         assert_eq!(v["node"], 3);
         assert_eq!(v["records"][0]["ev"], "run");
-        let all = serde_json::to_value(TraceWire::TraceAll {
-            records: vec![json!({"ts": 1.0})],
-        })
-        .unwrap();
-        assert_eq!(all["op"], "trace-all");
-        assert_eq!(all["records"][0]["ts"], 1.0);
     }
 
     #[test]

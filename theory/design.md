@@ -1,9 +1,9 @@
 # API Interface
 
-DistriLake runs `lake build` across multiple host machines, and coordinates them using network protocol. The mathematical model and protocols are defined inside `protocol.md`. This document describes the user API interface that actually runs the system.
+DistriLake runs `lake build` across multiple host machines, and coordinates them using the P2P network protocol. The mathematical model and protocol are defined inside `protocol.md`. This document describes the user API interface that actually runs the system.
 
 ## Preparation
-As described in the protocol document, each Lean project is a DAG, and the DAG guides the scheduling of workers. Therefore, before works are distributed across machines, we need this DAG and `w(v)` to be pre-computed. In reality, this is first done by a volunteer with a strong machine. The volunteer runs DistriLake profiler on the whole Lean project and saves global DAG, which can be distributed and utilized for future runs.
+As described in the protocol document, each Lean project is a DAG, and the DAG guides the scheduling of peers. Therefore, before works are distributed across machines, we need this DAG and `w(v)` to be pre-computed. In reality, this is first done by a volunteer with a strong machine. The volunteer runs DistriLake profiler on the whole Lean project and saves global DAG, which can be distributed and utilized for future runs.
 
 ```bash
 dlake profile /path/to/project
@@ -12,40 +12,34 @@ dlake profile /path/to/project
 This generates the `.dlake` file that the system recognizes:
 
 ```
-{"version": 1,
+{"version": 2,
  "fingerprint": "…",            # everything the build depends on: the project's sources, lakefile/manifest/toolchain, and the dependency packages
  "has_costs": true,
  "modules": {"A": ["A.B"], …},  # the DAG: module -> direct imports
  "costs":   {"A": 123456, …}}   # w(v), instructions
 ```
 
-If the project is too large to profile, we could run with `--no-cost` flag and only store DAG. In this case, `w(v)` is set to 1 for all modules by default. Protocols V3/V4 then warn at startup, because weighted scheduling has nothing to weigh.
+If the project is too large to profile, we could run with `--no-cost` flag and only store DAG. In this case, `w(v)` is set to 1 for all modules by default. The P2P protocol then warns at startup, because weighted scheduling has nothing to weigh.
 
 ## Cluster Compilation
-Each machine runs DistriLake and communicate with other machines, forming a collaborative network. When starting DistriLake service, each node reads from a config file containing necessary information:
+Each machine runs DistriLake and communicates with other machines, forming a peer-to-peer network. When starting DistriLake, each node reads from a config file containing necessary information:
 
 ```toml
-protocol = "v4"
-id = 1                     # 1-based: v1-v3 node 1 is the manager
-n = 8                      # v2-v4: jobs per node (v1 is 1)
+id = 1                     # 1-based peer index, 1..N
+n = 8                      # jobs per peer
 
-manager_addr = ...         # only for v1-v3
-worker_addr = [...]        # only for v4: every node's address, index order
+worker_addr = [...]        # every peer's address, index order
 supernode = [[...], ...]   # supernode groups
 secret_key = "..."         # authentication
 
 lean_project = "/path/to/project"
 lean_dag = "/path/to/project.dlake"
 save_trace = "/path/to/.dtrace"     # after the build, the merged trace of the run
-
-workers = 8                # v1-v3 manager: how many workers to wait for
-listen = "0.0.0.0:8765"    # v1-v3 manager: bind address
-t = 0.1                    # v3 manager: scheduling window, seconds
 ```
 
-A key that belongs to another protocol is an error, so a config cannot start a node in the wrong role.
+An unknown key is an error, including the keys (`protocol`, `manager_addr`, `workers`, `listen`, `t`) of the archived centralized protocols.
 
-Each node must start with the identical Lean project and DAG. DistriLake will test the connectivity of networks and consistency of each worker's Lean project. Run the following command on all nodes:
+Each node must start with the identical Lean project and DAG. DistriLake will test the connectivity of the network and the consistency of each peer's Lean project. Run the following command on all nodes:
 
 ```bash
 dlake check config.toml
@@ -63,7 +57,7 @@ After the check passes, start the compilation process:
 dlake build config.toml
 ```
 
-When the process finishes, each worker has a fully built project locally. The trace is aggregated across all machines by an all-reduce after the build: every node sends its own records to the others (v1-v3 through the manager, v4 to every peer) and writes the merged trace to `save_trace`, so any node of the run has the whole timeline for analysis and visualization.
+When the process finishes, each peer has a fully built project locally. The trace is aggregated across all machines by an all-reduce after the build: every node sends its own records to every other peer and writes the merged trace to `save_trace`, so any peer of the run has the whole timeline for analysis and visualization.
 
 The run is fail-fast: a node that disconnects aborts the build with the reason, and the merge refuses to produce a partial trace. Currently there is no crash recovery or rejoin.
 

@@ -5,7 +5,7 @@
 //! merges the files of one run into the event file the visualizers read (`viz/timeline.py`,
 //! `viz/video.py`), in the vocabulary of the earlier prototype:
 //!
-//!   {"ev":"run","protocol":P,"nodes":["n2",...],"slots":{"n2":8,...},"modules":M,"t":0}
+//!   {"ev":"run","protocol":"p2p","nodes":["n1",...],"slots":{"n1":8,...},"modules":M,"t":0}
 //!   {"ev":"claim","m":v,"node":"n3","t":..}          compile of v starts on its builder
 //!   {"ev":"put","m":v,"node":"n3","bytes":..,"build_s":..,"rc":0,
 //!    "t_up0":..,"t":..}                              b(v) leaves the builder (t_up0 .. t)
@@ -13,16 +13,14 @@
 //!                                                   b(v) sent to n2 (t) .. installed there (t_end)
 //!   {"ev":"finish","ok":true,"t":..}
 //!
-//! `t` is seconds since the earliest `run` record. Protocols 1-3: put = the upload to the
-//! manager as the manager received it, get = the manager's push. Protocol 4: there is no
-//! store; put = b(v) is ready on the builder, get = the builder's send to that peer. Without
+//! `t` is seconds since the earliest `run` record. There is no store: put = b(v) is ready on
+//! the builder, get = the builder's send to that peer.
 //!
 //! Per-node records (what each node writes):
-//!   run      {role: manager|worker|peer, protocol, node, n?, workers?, modules}
+//!   run      {role: peer, protocol: "p2p", n, workers, modules}
 //!   compile  {m}                                   builder: lean starts
 //!   built    {m, rc, seconds, bytes}               builder: lean finished, b(v) packed
-//!   upload   {m, node, bytes, t0, t1}               manager: done(v) header .. bundle read
-//!   send     {m, to, bytes, t0, t1}                 manager push / peer broadcast, per recipient
+//!   send     {m, to, bytes, t0, t1}                 peer broadcast, per recipient
 //!   recv     {m, from, bytes}                       receiver: b(v) installed
 //!   finish   {ok}
 //! Clocks: the nodes' wall clocks are compared directly, so across hosts the merge is as good
@@ -110,18 +108,18 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         .map(|r| r["ts"].as_f64().unwrap())
         .fold(f64::INFINITY, f64::min);
     let rel = |ts: f64| round6(ts - origin);
-    let protocols: BTreeSet<u64> = runs.iter().filter_map(|r| r["protocol"].as_u64()).collect();
+    let protocols: BTreeSet<&str> = runs.iter().filter_map(|r| r["protocol"].as_str()).collect();
     ensure!(
         protocols.len() == 1,
         "traces from different runs (protocols {protocols:?})"
     );
     let protocol = *protocols.iter().next().unwrap();
-    // builders: workers (1-3) or peers (4), with their n
+    // builders: peers, with their n
     let mut slots: BTreeMap<u64, u64> = BTreeMap::new();
     let mut modules = 0;
     for r in &runs {
         modules = modules.max(r["modules"].as_u64().unwrap_or(0));
-        if r["role"] == "worker" || r["role"] == "peer" {
+        if r["role"] == "peer" {
             slots.insert(r["by"].as_u64().unwrap(), r["n"].as_u64().unwrap_or(0));
         }
     }
@@ -149,10 +147,6 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
     for r in by_ev(&recs, "built") {
         built.insert(str_of(r, "m")?, r);
     }
-    let mut upload: BTreeMap<String, &Value> = BTreeMap::new();
-    for r in by_ev(&recs, "upload") {
-        upload.insert(str_of(r, "m")?, r);
-    }
     let mut send: BTreeMap<(String, u64), &Value> = BTreeMap::new();
     for r in by_ev(&recs, "send") {
         send.insert(
@@ -176,17 +170,10 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         );
         lines.push(json!({"ev": "claim", "m": m, "node": node(who), "t": rel(cts)}));
         let built_ts = b["ts"].as_f64().unwrap();
-        let (t_up0, t_up1) = match upload.get(m) {
-            Some(u) => (
-                u["t0"].as_f64().unwrap_or(built_ts),
-                u["t1"].as_f64().unwrap_or(built_ts),
-            ),
-            None => (built_ts, built_ts),
-        };
         lines.push(json!({
             "ev": "put", "m": m, "node": node(who), "bytes": b["bytes"],
             "build_s": b["seconds"], "rc": b["rc"],
-            "t_up0": rel(t_up0), "t": rel(t_up1),
+            "t_up0": rel(built_ts), "t": rel(built_ts),
         }));
     }
     for r in by_ev(&recs, "recv") {
@@ -197,10 +184,14 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
             .get(&(m.clone(), to))
             .and_then(|s| s["t0"].as_f64())
             .unwrap_or(t_end);
-        lines.push(
-            json!({"ev": "get", "m": m, "node": node(to), "bytes": r["bytes"],
-                          "t": rel(t0), "t_end": rel(t_end)}),
-        );
+        let mut get = json!({"ev": "get", "m": m, "node": node(to), "bytes": r["bytes"],
+                             "t": rel(t0), "t_end": rel(t_end)});
+        if r["shared"].as_bool() == Some(true) {
+            // a supernode notice: readiness without a transfer, which the video draws as
+            // nothing and counts separately from a real (possibly unmeasured) transfer
+            get["shared"] = json!(true);
+        }
+        lines.push(get);
     }
     let finish = by_ev(&recs, "finish")
         .filter_map(|r| r["ts"].as_f64())
@@ -262,41 +253,29 @@ mod tests {
     fn merge_rebuilds_the_visualizer_events() {
         let d = std::env::temp_dir().join(format!("dl-trace-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let (m, w2, w3) = (d.join("m"), d.join("w2"), d.join("w3"));
-        // one module "A" built on n2 and pushed to n3; clock 100 is t = 0
+        let (p1, p2) = (d.join("p1"), d.join("p2"));
+        // one module "A" built on n1 and sent to n2; clock 100 is t = 0
         write(
-            &m,
+            &p1,
             &[
-                json!({"ev": "run", "role": "manager", "protocol": 1, "workers": 2, "modules": 1, "ts": 100.0, "by": 1}),
-                json!({"ev": "upload", "m": "A", "node": 2, "bytes": 10, "t0": 101.0, "t1": 101.5, "ts": 101.5, "by": 1}),
-                json!({"ev": "send", "m": "A", "to": 3, "bytes": 10, "t0": 102.0, "t1": 102.1, "ts": 102.1, "by": 1}),
+                json!({"ev": "run", "role": "peer", "protocol": "p2p", "n": 1, "workers": 2, "modules": 1, "ts": 100.0, "by": 1}),
+                json!({"ev": "compile", "m": "A", "ts": 100.5, "by": 1}),
+                json!({"ev": "built", "m": "A", "rc": 0, "seconds": 0.4, "bytes": 10, "ts": 100.9, "by": 1}),
+                json!({"ev": "send", "m": "A", "to": 2, "bytes": 10, "t0": 101.0, "t1": 101.1, "ts": 101.1, "by": 1}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 1}),
             ],
         );
         write(
-            &w2,
+            &p2,
             &[
-                json!({"ev": "run", "role": "worker", "protocol": 1, "n": 1, "modules": 1, "ts": 100.2, "by": 2}),
-                json!({"ev": "compile", "m": "A", "ts": 100.5, "by": 2}),
-                json!({"ev": "built", "m": "A", "rc": 0, "seconds": 0.4, "bytes": 10, "ts": 100.9, "by": 2}),
+                json!({"ev": "run", "role": "peer", "protocol": "p2p", "n": 1, "workers": 2, "modules": 1, "ts": 100.1, "by": 2}),
+                json!({"ev": "recv", "m": "A", "from": 1, "bytes": 10, "ts": 102.2, "by": 2}),
                 json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 2}),
-            ],
-        );
-        write(
-            &w3,
-            &[
-                json!({"ev": "run", "role": "worker", "protocol": 1, "n": 1, "modules": 1, "ts": 100.1, "by": 3}),
-                json!({"ev": "recv", "m": "A", "from": 1, "bytes": 10, "ts": 102.2, "by": 3}),
-                json!({"ev": "finish", "ok": true, "ts": 103.0, "by": 3}),
             ],
         );
         let out = d.join("run.jsonl");
         merge(
-            &[
-                m.display().to_string(),
-                w2.display().to_string(),
-                w3.display().to_string(),
-            ],
+            &[p1.display().to_string(), p2.display().to_string()],
             out.to_str().unwrap(),
         )
         .unwrap();
@@ -306,25 +285,21 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(ev[0]["ev"], "run");
-        assert_eq!(ev[0]["protocol"], 1);
-        assert_eq!(ev[0]["nodes"], json!(["n2", "n3"]));
+        assert_eq!(ev[0]["protocol"], "p2p");
+        assert_eq!(ev[0]["nodes"], json!(["n1", "n2"]));
         let claim = ev.iter().find(|e| e["ev"] == "claim").unwrap();
         let put = ev.iter().find(|e| e["ev"] == "put").unwrap();
         let get = ev.iter().find(|e| e["ev"] == "get").unwrap();
-        assert_eq!(claim["node"], "n2");
+        assert_eq!(claim["node"], "n1");
         assert_eq!(claim["t"], 0.5); // 100.5 - 100.0
-        assert_eq!(put["t"], 1.5); // the manager's bundle read, not the worker's clock
-        assert_eq!(get["node"], "n3");
-        assert_eq!(get["t"], 2.0); // the manager's send began
-        assert_eq!(get["t_end"], 2.2); // installed on n3
+        assert_eq!(put["t"], 0.9); // b(v) is ready on its builder
+        assert_eq!(get["node"], "n2");
+        assert_eq!(get["t"], 1.0); // the builder's send began
+        assert_eq!(get["t_end"], 2.2); // installed on n2
         let ts: Vec<f64> = ev.iter().map(|e| e["t"].as_f64().unwrap()).collect();
         assert!(ts.windows(2).all(|w| w[0] <= w[1]), "not sorted: {ts:?}");
-        // a missing worker trace is refused
-        assert!(merge(
-            &[m.display().to_string(), w2.display().to_string()],
-            "/dev/null"
-        )
-        .is_err());
+        // a missing peer trace is refused
+        assert!(merge(&[p1.display().to_string()], "/dev/null").is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

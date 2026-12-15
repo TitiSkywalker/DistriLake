@@ -26,7 +26,7 @@ lx() { sg lxd -c "lxc $*"; }
 python3 - "$DLAKE" <<'EOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d.get("version") == 1, f"unsupported .dlake version {d.get('version')}"
+assert d.get("version") == 2, f"unsupported .dlake version {d.get('version')}"
 mods, costs = d["modules"], d["costs"]
 assert set(mods) == set(costs), (
     f"{len(set(mods) - set(costs))} modules without cost, {len(set(costs) - set(mods))} costs "

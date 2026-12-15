@@ -1,4 +1,4 @@
-//! distrilake: distributed Lean builds, protocols 1-4 of theory/protocol.md.
+//! distrilake: distributed Lean builds with the P2P protocol of theory/protocol.md.
 //!
 //! The command line is declared with clap: `distrilake <SUBCOMMAND> --help` documents every
 //! subcommand and option, and this comment is the overview.
@@ -6,6 +6,12 @@
 //! The inputs of every node are the Lean project (`--root`), its DAG (`--dag DAG.json`) and
 //! w(v), the instructions to compile each module (`--costs COSTS.json`).
 //!
+//! User-facing API:
+//!   distrilake profile PROJECT [--out FILE] [--no-cost] [--jobs J] ...
+//!   distrilake check CONFIG.toml
+//!   distrilake build CONFIG.toml
+//!
+//! Lower-level P2P commands:
 //!   distrilake dag   --root DIR [--out DAG.json] [--scan-imports]
 //!       DAG.json from the sources' import headers
 //!   distrilake costs --root DIR --dag DAG.json --out COSTS.json [--jobs J] [--lean PATH]
@@ -13,29 +19,16 @@
 //!     w(v) of every module: one `lean` per module under `perf stat` (instructions:u + :k),
 //!     in dependency order, J compiles at a time (default 1), into the workspace's .lake/build.
 //!
-//! Protocols 1-3 (one manager + N workers):
-//!   distrilake manager --protocol P --root DIR --dag DAG.json --costs W.json --workers N
-//!                      [--listen ADDR] [--t SECONDS] [--events E.jsonl] [--token T]
-//!   distrilake worker  --protocol P --root DIR --dag DAG.json --costs W.json --node I
-//!                      --manager ADDR [--n JOBS] [--lean PATH] [--events E.jsonl]
-//!                      [--token T]
-//!     P = 1: single FCFS (n = 1)
-//!     P = 2: multiple FCFS (--n, default 8)
-//!     P = 3: weighted scheduling (--n, manager --t, default 0.1 s)
-//!   Worker indices I are 2..N+1 (node 1 is the manager).
-//!
-//! Protocol 4 (N workers, no manager):
 //!   distrilake peer --root DIR --dag DAG.json --costs W.json --node I
 //!                   --peers ADDR1,ADDR2,... [--n JOBS] [--lean PATH] [--events E.jsonl]
 //!                   [--token T]
-//!   I is 1..N; --peers lists every worker's address in index order (own entry = listen address).
+//!   I is 1..N; --peers lists every peer's address in index order (own entry = listen address).
 //!
 //! DAG.json maps each module of the project's own libraries to its imports:
 //!   {"P": ["P.A", "P.B"], "P.A": [], "P.B": []}
 //! (the form {"P": {"deps": [...]}} is accepted too; `distrilake dag` writes the first form).
-//! Traces (any node): --trace FILE writes that node's trace; merge one run's node traces with
-//!   distrilake trace OUT.jsonl MANAGER_TRACE WORKER_TRACE...     (protocols 1-3)
-//!   distrilake trace OUT.jsonl PEER_TRACE...                     (protocol 4)
+//! Traces: --trace FILE writes that node's trace; merge one run's node traces with
+//!   distrilake trace OUT.jsonl PEER_TRACE...
 //! and render OUT.jsonl with viz/timeline.py and viz/video.py (see src/trace.rs).
 //!
 //! COSTS.json maps the same modules to w(v) (instructions), e.g. from an earlier build; every
@@ -52,12 +45,11 @@
 
 use dlake_core::{config, costs, dag, dlake, trace, workspace};
 use dlake_net::comm;
-use dlake_protocols::{centralized, merge_trace, protocol1, protocol2, protocol3, protocol4};
+use dlake_protocols::{merge_trace, p2p};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -66,7 +58,7 @@ use dlake_net::proto::Hello;
 
 // ---- the command line ----------------------------------------------------------------------
 
-/// distrilake: distributed Lean builds, protocols 1-4 of theory/protocol.md.
+/// distrilake: distributed Lean builds with the P2P protocol.
 #[derive(Parser)]
 #[command(name = "distrilake", version)]
 struct Cli {
@@ -80,11 +72,7 @@ enum Cmd {
     Dag(DagArgs),
     /// w(v) of every module, one `lean` per module under `perf stat`
     Costs(CostsArgs),
-    /// protocols 1-3: hand the modules of the DAG to N workers
-    Manager(ManagerArgs),
-    /// protocols 1-3: build the modules the manager hands out
-    Worker(WorkerArgs),
-    /// protocol 4: N workers in one full mesh, no manager
+    /// N peers in one full mesh (the P2P protocol)
     Peer(PeerArgs),
     /// merge one run's per-node traces into one file
     Trace(TraceArgs),
@@ -92,7 +80,7 @@ enum Cmd {
     Profile(ProfileArgs),
     /// check that this node's inputs agree with every node it talks to
     Check(CheckArgs),
-    /// run the protocol of a config file
+    /// run the P2P protocol from a config file
     Build(BuildArgs),
 }
 
@@ -113,7 +101,7 @@ impl ProjectArgs {
     }
 }
 
-/// What a manager, worker or peer reads besides its own role: the inputs and the run's logs.
+/// What a peer reads besides its own role: the inputs and the run's logs.
 #[derive(Args)]
 struct ClusterArgs {
     #[command(flatten)]
@@ -173,54 +161,13 @@ struct CostsArgs {
 }
 
 #[derive(Args)]
-struct ManagerArgs {
-    #[command(flatten)]
-    cluster: ClusterArgs,
-    /// protocol version: 1 single FCFS, 2 multiple FCFS, 3 weighted
-    #[arg(long, value_name = "P")]
-    protocol: u32,
-    /// number of workers (at least 1)
-    #[arg(long, value_name = "N")]
-    workers: usize,
-    /// address to listen on
-    #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:8765")]
-    listen: String,
-    /// protocol 3 only: scheduling interval, seconds (finite, >= 0)
-    #[arg(
-        long,
-        value_name = "SECONDS",
-        default_value_t = 0.1,
-        allow_hyphen_values = true
-    )]
-    t: f64,
-}
-
-#[derive(Args)]
-struct WorkerArgs {
-    #[command(flatten)]
-    cluster: ClusterArgs,
-    /// protocol version: 1, 2 or 3
-    #[arg(long, value_name = "P")]
-    protocol: u32,
-    /// this worker's index, 2..N+1 (node 1 is the manager)
-    #[arg(long, value_name = "I")]
-    node: usize,
-    /// the manager's address
-    #[arg(long, value_name = "ADDR")]
-    manager: String,
-    /// places this worker may hold (default 8; protocol 1 needs n = 1)
-    #[arg(long, value_name = "JOBS")]
-    n: Option<usize>,
-}
-
-#[derive(Args)]
 struct PeerArgs {
     #[command(flatten)]
     cluster: ClusterArgs,
     /// this node's index, 1..N
     #[arg(long, value_name = "I")]
     node: usize,
-    /// every worker's address, in index order
+    /// every peer's address, in index order
     #[arg(
         long,
         value_name = "ADDR1,ADDR2,...",
@@ -228,7 +175,7 @@ struct PeerArgs {
         required = true
     )]
     peers: Vec<String>,
-    /// places this worker may hold (default 8)
+    /// places this peer may hold (default 8)
     #[arg(long, value_name = "JOBS")]
     n: Option<usize>,
 }
@@ -292,8 +239,6 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Dag(a) => dag_cmd(a),
         Cmd::Costs(a) => costs_cmd(a),
-        Cmd::Manager(a) => manager_cmd(a),
-        Cmd::Worker(a) => worker_cmd(a),
         Cmd::Peer(a) => peer_cmd(a),
         Cmd::Trace(a) => trace::merge(&a.inputs, &a.out),
         Cmd::Profile(a) => profile_cmd(a),
@@ -306,25 +251,6 @@ fn default_lean() -> PathBuf {
     std::env::var_os("LEAN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("lean"))
-}
-
-/// The protocol of a manager or worker: 1..3 (protocol 4 is `distrilake peer`).
-fn protocol(p: u32) -> Result<u32> {
-    ensure!(
-        (1..=3).contains(&p),
-        "--protocol must be 1, 2 or 3 here (protocol 4 is `distrilake peer`)"
-    );
-    Ok(p)
-}
-
-/// --t as a Duration. `Duration::from_secs_f64` panics on a negative or NaN value, so the
-/// number is checked first.
-fn seconds(t: f64) -> Result<Duration> {
-    ensure!(
-        t.is_finite() && t >= 0.0,
-        "--t must be a finite number of seconds >= 0, got {t}"
-    );
-    Ok(Duration::from_secs_f64(t))
 }
 
 /// w(v) per module from a JSON object {module: instructions}; every module must have one.
@@ -391,7 +317,7 @@ fn costs_cmd(a: CostsArgs) -> Result<()> {
     Ok(())
 }
 
-/// The inputs of a legacy run (manager/worker/peer), loaded against the project's sources.
+/// The inputs of a legacy peer run, loaded against the project's sources.
 struct Run {
     ws: workspace::Workspace,
     dag: dag::Dag,
@@ -424,82 +350,7 @@ impl Run {
     }
 }
 
-/// `distrilake manager`: protocols 1-3, one manager that hands modules to its workers.
-fn manager_cmd(a: ManagerArgs) -> Result<()> {
-    let p = protocol(a.protocol)?;
-    ensure!(a.workers >= 1, "--workers must be at least 1");
-    let t = seconds(a.t)?;
-    let run = Run::load(&a.cluster)?;
-    let modules = run.dag.modules.iter().cloned().collect();
-    let events = a.cluster.events.unwrap_or_else(|| "manager.jsonl".into());
-    let trace = a.cluster.trace;
-    let hello = run.hello;
-    match p {
-        1 => protocol1::manager(
-            a.listen,
-            a.workers,
-            modules,
-            events,
-            hello,
-            trace,
-            config::Supernodes::implicit(),
-        ),
-        2 => protocol2::manager(
-            a.listen,
-            a.workers,
-            modules,
-            events,
-            hello,
-            trace,
-            config::Supernodes::implicit(),
-        ),
-        _ => protocol3::manager(
-            a.listen,
-            a.workers,
-            modules,
-            events,
-            t,
-            hello,
-            trace,
-            config::Supernodes::implicit(),
-        ),
-    }
-}
-
-/// `distrilake worker`: protocols 1-3, one worker of a manager.
-fn worker_cmd(a: WorkerArgs) -> Result<()> {
-    let p = protocol(a.protocol)?;
-    ensure!(
-        a.node >= 2,
-        "worker indices are 2..N+1 (node 1 is the manager)"
-    );
-    if p == 1 {
-        ensure!(a.n.is_none_or(|n| n == 1), "protocol 1 has n = 1");
-    }
-    let n = a.n.unwrap_or(8);
-    let Run {
-        ws,
-        dag,
-        costs,
-        hello,
-    } = Run::load(&a.cluster)?;
-    let inputs = centralized::Inputs {
-        manager: a.manager,
-        node: a.node,
-        events: a.cluster.events,
-        dag,
-        ws,
-        hello,
-        trace: a.cluster.trace,
-    };
-    match p {
-        1 => protocol1::worker(inputs),
-        2 => protocol2::worker(inputs, n),
-        _ => protocol3::worker(inputs, n, costs),
-    }
-}
-
-/// `distrilake peer`: protocol 4, N workers in one full mesh.
+/// `distrilake peer`: N peers in one full mesh.
 fn peer_cmd(a: PeerArgs) -> Result<()> {
     ensure!(
         (1..=a.peers.len()).contains(&a.node),
@@ -513,8 +364,8 @@ fn peer_cmd(a: PeerArgs) -> Result<()> {
         costs,
         hello,
     } = Run::load(&a.cluster)?;
-    protocol4::run(
-        protocol4::Config {
+    p2p::run(
+        p2p::Config {
             node: a.node,
             peers: a.peers,
             supers: config::Supernodes::implicit(),
@@ -615,84 +466,40 @@ fn check(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let i = inputs(&cfg)?;
     let wait = std::time::Duration::from_secs(120);
-    match cfg.protocol {
-        1..=3 if cfg.is_manager() => {
-            let w = cfg.worker_count();
-            let listener = TcpListener::bind(cfg.listen_addr())
-                .with_context(|| format!("check: bind {}", cfg.listen_addr()))?;
-            let mut seen = BTreeSet::new();
-            while seen.len() < w {
-                let peer = comm::accept_deadline(
-                    &listener,
-                    1,
-                    &i.hello,
-                    &mut |node| {
-                        ensure!(
-                            (2..=w + 1).contains(&node),
-                            "node {node} outside 2..={}",
-                            w + 1
-                        );
-                        ensure!(seen.insert(node), "node {node} connected twice");
-                        Ok(())
-                    },
-                    wait,
-                )?;
-                let node = peer.node();
-                eprintln!("check: node {node} agrees on the project, the DAG and w(v)");
-            }
-        }
-        1..=3 => {
-            let manager = cfg.manager.clone().unwrap();
-            let peer = comm::dial(&manager, cfg.id, &i.hello)
-                .with_context(|| format!("check: connecting to the manager at {manager}"))?;
-            let node = peer.node();
-            ensure!(
-                node == 1,
-                "{manager} answered as node {node}, expected the manager (1)"
-            );
-        }
-        _ => {
-            let addrs = &cfg.peers;
-            let me = cfg.id;
-            let listener = TcpListener::bind(&addrs[me - 1])
-                .with_context(|| format!("check: bind {}", addrs[me - 1]))?;
-            for j in 1..me {
-                let got = comm::dial(&addrs[j - 1], me, &i.hello)?.node();
-                ensure!(
-                    got == j,
-                    "{} answered as node {got}, expected {j}",
-                    addrs[j - 1]
-                );
-            }
-            let mut seen = BTreeSet::new();
-            while seen.len() < addrs.len() - me {
-                let peer = comm::accept_deadline(
-                    &listener,
-                    me,
-                    &i.hello,
-                    &mut |node| {
-                        ensure!(
-                            (me + 1..=addrs.len()).contains(&node),
-                            "node {node} outside {}..={}",
-                            me + 1,
-                            addrs.len()
-                        );
-                        ensure!(seen.insert(node), "node {node} connected twice");
-                        Ok(())
-                    },
-                    wait,
-                )?;
-                let node = peer.node();
-                eprintln!("check: peer {node} agrees on the project, the DAG and w(v)");
-            }
-        }
+    let addrs = &cfg.peers;
+    let me = cfg.id;
+    let listener = TcpListener::bind(&addrs[me - 1])
+        .with_context(|| format!("check: bind {}", addrs[me - 1]))?;
+    for j in 1..me {
+        let got = comm::dial(&addrs[j - 1], me, &i.hello)?.node();
+        ensure!(
+            got == j,
+            "{} answered as node {got}, expected {j}",
+            addrs[j - 1]
+        );
     }
-    println!(
-        "check ok: protocol v{} node {}, {} modules",
-        cfg.protocol,
-        cfg.id,
-        i.dag.modules.len()
-    );
+    let mut seen = BTreeSet::new();
+    while seen.len() < addrs.len() - me {
+        let peer = comm::accept_deadline(
+            &listener,
+            me,
+            &i.hello,
+            &mut |node| {
+                ensure!(
+                    (me + 1..=addrs.len()).contains(&node),
+                    "node {node} outside {}..={}",
+                    me + 1,
+                    addrs.len()
+                );
+                ensure!(seen.insert(node), "node {node} connected twice");
+                Ok(())
+            },
+            wait,
+        )?;
+        let node = peer.node();
+        eprintln!("check: peer {node} agrees on the project, the DAG and w(v)");
+    }
+    println!("check ok: node {}, {} modules", cfg.id, i.dag.modules.len());
     Ok(())
 }
 
@@ -701,12 +508,11 @@ fn check(path: &Path) -> Result<()> {
 fn build(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
     let i = inputs(&cfg)?;
-    if cfg.protocol >= 3 && !i.dl.has_costs {
+    if !i.dl.has_costs {
         eprintln!(
             "warning: {} was profiled with --no-cost (w(v) = 1 everywhere): the weighted \
-             scheduling of protocol v{} has nothing to weigh",
-            cfg.dlake.display(),
-            cfg.protocol
+             P2P scheduling has nothing to weigh",
+            cfg.dlake.display()
         );
     }
     // the node's own records; the merged trace replaces it at the end
@@ -728,90 +534,23 @@ fn build(path: &Path) -> Result<()> {
         hello,
     } = i;
 
-    if cfg.is_manager() {
-        let modules = dag.modules.iter().cloned().collect();
-        let listen = cfg.listen_addr();
-        let w = cfg.worker_count();
-        match cfg.protocol {
-            1 => protocol1::manager(
-                listen,
-                w,
-                modules,
-                events,
-                hello.clone(),
-                trace.clone(),
-                supers.clone(),
-            )?,
-            2 => protocol2::manager(
-                listen,
-                w,
-                modules,
-                events,
-                hello.clone(),
-                trace.clone(),
-                supers.clone(),
-            )?,
-            _ => protocol3::manager(
-                listen,
-                w,
-                modules,
-                events,
-                seconds(cfg.t)?,
-                hello.clone(),
-                trace.clone(),
-                supers.clone(),
-            )?,
-        }
-    } else if cfg.protocol <= 3 {
-        let inputs = centralized::Inputs {
-            manager: cfg.manager.clone().unwrap(),
+    p2p::run(
+        p2p::Config {
             node: cfg.id,
+            peers: cfg.peers.clone(),
+            supers: supers.clone(),
+            n: cfg.n,
+            costs,
             events: Some(events),
-            dag,
-            ws,
             hello: hello.clone(),
             trace: trace.clone(),
-        };
-        match cfg.protocol {
-            1 => protocol1::worker(inputs)?,
-            2 => protocol2::worker(inputs, cfg.n)?,
-            _ => protocol3::worker(inputs, cfg.n, costs)?,
-        }
-    } else {
-        protocol4::run(
-            protocol4::Config {
-                node: cfg.id,
-                peers: cfg.peers.clone(),
-                supers: supers.clone(),
-                n: cfg.n,
-                costs,
-                events: Some(events),
-                hello: hello.clone(),
-                trace: trace.clone(),
-            },
-            dag,
-            ws,
-        )?;
-    }
+        },
+        dag,
+        ws,
+    )?;
 
     if let (Some(out), Some(local)) = (&cfg.trace, &node_trace) {
-        let role = if cfg.protocol >= 4 {
-            merge_trace::Role::Peer {
-                addrs: cfg.peers.clone(),
-                id: cfg.id,
-            }
-        } else if cfg.is_manager() {
-            merge_trace::Role::Manager {
-                listen: cfg.listen_addr(),
-                workers: cfg.worker_count(),
-            }
-        } else {
-            merge_trace::Role::Worker {
-                manager: cfg.manager.clone().unwrap(),
-                id: cfg.id,
-            }
-        };
-        merge_trace::run(role, hello, local, Some(out))?;
+        merge_trace::run(&cfg.peers, cfg.id, hello, local, Some(out))?;
         let _ = std::fs::remove_file(local);
     }
     Ok(())
@@ -841,24 +580,6 @@ mod tests {
         parse("dag --root /p --out /d.json").unwrap();
         parse("costs --root /p --dag /d.json --out /c.json --jobs 2 --events /e.jsonl --lean /l")
             .unwrap();
-        parse(
-            "manager --protocol 3 --root /p --dag /d --costs /c --workers 4 \
-             --listen 127.0.0.1:23000 --events /e --t 0.05 --trace /t",
-        )
-        .unwrap();
-        match parse(
-            "worker --protocol 2 --root /p --dag /d --costs /c --node 2 \
-             --manager 127.0.0.1:23000 --lean /l --n 3 --events /e --trace /t",
-        )
-        .unwrap()
-        {
-            Cmd::Worker(w) => {
-                assert_eq!(w.protocol, 2);
-                assert_eq!(w.node, 2);
-                assert_eq!(w.n, Some(3));
-            }
-            _ => panic!("not a worker"),
-        }
         match parse(
             "peer --root /p --dag /d --node 1 --peers a:1,b:2,c:3 --n 3 --costs /c \
              --lean /l --events /e --trace /t",
@@ -880,40 +601,21 @@ mod tests {
 
     #[test]
     fn defaults_are_preserved() {
-        match parse("manager --protocol 3 --root /p --dag /d --costs /c --workers 1").unwrap() {
-            Cmd::Manager(m) => {
-                assert_eq!(m.cluster.project.root, Path::new("/p"));
-                assert_eq!(m.listen, "0.0.0.0:8765");
-                assert!((m.t - 0.1).abs() < f64::EPSILON);
+        match parse("peer --root /p --dag /d --costs /c --node 1 --peers a:1").unwrap() {
+            Cmd::Peer(p) => {
+                assert_eq!(p.cluster.project.root, Path::new("/p"));
+                assert_eq!(p.n, None);
             }
-            _ => panic!("not a manager"),
-        }
-        // protocol 1 with no --n: n defaults to 8 and is ignored, as before
-        parse("worker --protocol 1 --root /p --dag /d --costs /c --node 2 --manager m:1").unwrap();
-    }
-
-    #[test]
-    fn t_is_checked() {
-        // `--t -1` must reach the check (clap would otherwise read -1 as a flag)
-        match parse("manager --protocol 3 --root /p --dag /d --costs /c --workers 1 --t -1")
-            .unwrap()
-        {
-            Cmd::Manager(m) => assert_eq!(m.t, -1.0),
-            _ => panic!("not a manager"),
-        }
-        assert!(seconds(0.0).is_ok());
-        assert!(seconds(0.1).is_ok());
-        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let e = seconds(bad).unwrap_err();
-            assert!(format!("{e}").contains("--t"), "{e} does not mention --t");
+            _ => panic!("not a peer"),
         }
     }
 
     #[test]
-    fn protocol_range_is_1_to_3() {
-        assert!(protocol(1).is_ok());
-        assert!(protocol(3).is_ok());
-        assert!(protocol(0).is_err());
-        assert!(protocol(4).is_err());
+    fn removed_centralized_commands_are_rejected() {
+        assert!(parse("manager --root /p --dag /d --costs /c --workers 1").is_err());
+        assert!(parse("worker --root /p --dag /d --costs /c --node 2 --manager m:1").is_err());
+        assert!(
+            parse("peer --root /p --dag /d --costs /c --node 1 --peers a:1 --protocol 4").is_err()
+        );
     }
 }
