@@ -1,4 +1,4 @@
-# DistriLake: Distributed Lean 4 Compiler Framework
+# DistriLake: Distributed Lean 4 Compilation Framework
 
 DistriLake compiles large Lean 4 projects across a peer-to-peer cluster. Every node compiles modules, shares artifacts, and participates in scheduling; no manager node is needed. A peer runs up to n Lean jobs at once and coordinates with the others using measured module costs.
 
@@ -16,7 +16,7 @@ Software requirements:
 
 - Linux and a Lean 4 toolchain
 - Rust
-- The perf tool for measuring module costs (optional; passing --no-cost to profile skips measurement)
+- The perf tool for measuring module costs (optional)
 
 Build the tool:
 
