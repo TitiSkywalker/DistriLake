@@ -1,19 +1,12 @@
 # Running DistriLake builds on Kubernetes
 
-This directory is the Kubernetes recipe the ACK runs use. A run is a single Indexed Job of
-peers (protocol v4, the P2P protocol of `doc/protocol.md`): there is no manager Job and
-no per-node staging script.
+This directory is the Kubernetes recipe the ACK runs use. A run is a single Indexed Job of peers (protocol v4, the P2P protocol of `doc/protocol.md`): there is no manager Job and no per-node staging script.
 
-The namespace these runs live in allows no Services, no ConfigMaps and no Secrets. That
-shapes everything here:
+The namespace these runs live in allows no Services, no ConfigMaps and no Secrets. That shapes everything here:
 
-* **Peer discovery is a file rendezvous on the PVC.** Each pod writes its pod IP to
-  `<stage>/rendezvous/<name>/addr-<peer>` and waits until all peers have written one, then
-  builds its `worker_addr` list from those files.
-* **Configuration travels in the pod spec and the image**; the per-run `config.toml` is
-  written to `/tmp` inside the container by the Job itself.
-* **Run inputs sit on the PVC**, not in the image: sources, the prebuilt dependency
-  packages, and the `.dlake` DAG, unpacked into each pod's scratch by an init container.
+* **Peer discovery is a file rendezvous on the PVC.** Each pod writes its pod IP to `<stage>/rendezvous/<name>/addr-<peer>` and waits until all peers have written one, then builds its `worker_addr` list from those files.
+* **Configuration travels in the pod spec and the image**; the per-run `config.toml` is written to `/tmp` inside the container by the Job itself.
+* **Run inputs sit on the PVC**, not in the image: sources, the prebuilt dependency packages, and the `.dlake` DAG, unpacked into each pod's scratch by an init container.
 
 ## Layout
 
@@ -33,27 +26,19 @@ example/
   scripts/monitor.sh                prints job/pod state on change, exits when the job ends
 ```
 
-The manifests are templates: every `__NAME__`-style token is replaced from the
-environment by `scripts/render.sh`, which refuses to emit a manifest with a token left.
+The manifests are templates: every `__NAME__`-style token is replaced from the environment by `scripts/render.sh`, which refuses to emit a manifest with a token left.
 
 ## Reproduce on another machine
 
 What you need:
 
-* a Linux machine with podman (or docker), ~10 GB free disk, and access to
-  `releases.lean-lang.org` (or a cached toolchain tarball) and to a registry your cluster
-  can pull from;
+* a Linux machine with podman (or docker), ~10 GB free disk, and access to `releases.lean-lang.org` (or a cached toolchain tarball) and to a registry your cluster can pull from;
 * `kubectl` with a context that may create Jobs in the target namespace;
-* a shared (ReadWriteMany) PVC all peers mount, because inputs and traces are exchanged
-  through it;
-* a Lean project with `lean-toolchain` naming the toolchain version, its dependency
-  packages under `.lake/packages`, and a `.dlake` (built with `dlake profile PROJECT`; it
-  carries the DAG and the per-module costs);
-* optionally a relay host with docker for pushing images to a registry the build machine
-  cannot reach quickly.
+* a shared (ReadWriteMany) PVC all peers mount, because inputs and traces are exchanged through it;
+* a Lean project with `lean-toolchain` naming the toolchain version, its dependency packages under `.lake/packages`, and a `.dlake` (built with `dlake profile PROJECT`; it carries the DAG and the per-module costs);
+* optionally a relay host with docker for pushing images to a registry the build machine cannot reach quickly.
 
-Follow these steps in order. Every command is meant to be run from this directory; the
-`__PLACEHOLDER__` templates are rendered from the environment by `scripts/render.sh`.
+Follow these steps in order. Every command is meant to be run from this directory; the `__PLACEHOLDER__` templates are rendered from the environment by `scripts/render.sh`.
 
 **1. Build dlake.** The Job images run both, but the machine that builds images needs it:
 
@@ -62,46 +47,35 @@ cargo build --release -p dlake-cli   # produces target/release/distrilake
 export DLAKE_BIN=$PWD/../distrilake-rs/target/release/distrilake
 ```
 
-**2. Build the toolchain image** (the Lean version must equal the project's
-`lean-toolchain` verbatim). Either build `image/Dockerfile` directly — the build context
-is a `toolchain/` directory with the extracted release plus the `dlake` binary — or let
-the script fetch, chunk and build it:
+**2. Build the toolchain image** (the Lean version must equal the project's `lean-toolchain` verbatim). Either build `image/Dockerfile` directly — the build context is a `toolchain/` directory with the extracted release plus the `dlake` binary — or let the script fetch, chunk and build it:
 
 ```bash
 scripts/build-toolchain-image.sh v4.33.0 <base-with-gcc-python3-zstd-git> lean-dev:v4.33.0
 ```
 
-The script splits the tarball into ~700 MB layers; use it when a registry mirror in the
-push path rejects multi-GB layers. Both images can be built with podman or docker.
+The script splits the tarball into ~700 MB layers; use it when a registry mirror in the push path rejects multi-GB layers. Both images can be built with podman or docker.
 
-**3. Build the data image** from the project and the `.dlake` (sources + `.lake/packages`,
-no project build output):
+**3. Build the data image** from the project and the `.dlake` (sources + `.lake/packages`, no project build output):
 
 ```bash
 scripts/build-data-image.sh /path/to/project /path/to/project.dlake proj-data:v1
 ```
 
-**4. Push both images.** If the build machine can push to the cluster's registry, use
-`scripts/push-image.sh`; otherwise push to Docker Hub and run the same commands (or
-`scripts/relay-supervisor.sh`, which retries) on the relay host. Credentials come from the
-environment and are never stored:
+**4. Push both images.** If the build machine can push to the cluster's registry, use `scripts/push-image.sh`; otherwise push to Docker Hub and run the same commands (or `scripts/relay-supervisor.sh`, which retries) on the relay host. Credentials come from the environment and are never stored:
 
 ```bash
 SRC=user/lean-dev:v4.33.0 DST_REGISTRY=<registry> DST_NAMESPACE=<prefix> \
   scripts/push-image.sh
 ```
 
-**5. Check the image inside the cluster.** Render and apply `k8s/verify.yaml`; its log
-ends with `VERIFY_OK` when `lean --version`, `dlake --version` and the build tools are
-present:
+**5. Check the image inside the cluster.** Render and apply `k8s/verify.yaml`; its log ends with `VERIFY_OK` when `lean --version`, `dlake --version` and the build tools are present:
 
 ```bash
 NAME=verify IMAGE=<pushed-image> NAMESPACE=<ns> \
   scripts/render.sh k8s/verify.yaml | kubectl apply -f -
 ```
 
-**6. Put the data on the PVC.** `k8s/migrate.yaml` unpacks the data image into
-`<DATA_DIR>/{sources.tar,packages.tar,project.dlake}`:
+**6. Put the data on the PVC.** `k8s/migrate.yaml` unpacks the data image into `<DATA_DIR>/{sources.tar,packages.tar,project.dlake}`:
 
 ```bash
 NAME=migrate IMAGE=<data-image> PVC=<pvc> NAMESPACE=<ns> DATA_DIR=/stage/proj \
@@ -114,8 +88,7 @@ NAME=migrate IMAGE=<data-image> PVC=<pvc> NAMESPACE=<ns> DATA_DIR=/stage/proj \
 target/release/dlake-sim /path/to/project.dlake --protocol 4 --pods 16 --slots 4
 ```
 
-**8. Run it.** Export the run settings and either apply the rendered Job or let the driver
-retry failed attempts under fresh names:
+**8. Run it.** Export the run settings and either apply the rendered Job or let the driver retry failed attempts under fresh names:
 
 ```bash
 export NAMESPACE=<ns> PVC=<pvc> IMAGE=<pushed-image> DATA_DIR=/stage/proj \
@@ -125,10 +98,7 @@ NAME=run1 scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
 # or: TEMPLATE=k8s/run-v4.yaml RUN_PREFIX=run1 scripts/driver.sh
 ```
 
-**9. Monitor.** `JOB_PREFIX=run1- scripts/monitor.sh` prints the pod states (and, with
-`TRACE_ROOT` pointing at a local mount of the PVC, the built-module count) whenever they
-change, and exits when the Job ends. Traces and logs land under
-`<stage>/traces/<name>/` and `<stage>/logs/<name>/`.
+**9. Monitor.** `JOB_PREFIX=run1- scripts/monitor.sh` prints the pod states (and, with `TRACE_ROOT` pointing at a local mount of the PVC, the built-module count) whenever they change, and exits when the Job ends. Traces and logs land under `<stage>/traces/<name>/` and `<stage>/logs/<name>/`.
 
 **Environment variables** used by the scripts and templates:
 
@@ -150,34 +120,28 @@ change, and exits when the Job ends. Traces and logs land under
 
 ## Images
 
-Two images are involved, both built with podman on a machine that can reach the Lean
-release site:
+Two images are involved, both built with podman on a machine that can reach the Lean release site:
 
 | image | built by | contents |
 |---|---|---|
 | toolchain | `build-toolchain-image.sh <lean-version> <base> <tag>` | official Lean toolchain at `/opt/lean` + `dlake`; `<lean-version>` must equal the project's `lean-toolchain` |
 | data | `build-data-image.sh <project> <dlake> <tag>` | the project tree (without `.lake/build`) and its `.lake/packages` at `/opt/flt/project`, the DAG at `/opt/flt/project.dlake` |
 
-The toolchain tarball is split into ~700 MB chunks and the data image into chunks of the
-same size: each becomes one layer, so a mirror or relay that cannot carry a multi-GB layer
-never has to. The data image excludes the project's own build output, `.git`, and the
-intermediate `.c`/`.trace` files; the `.olean`, `.olean.server`, `.olean.private`, `.ilean`
-and `.ir` files are all needed when a module is imported, so they stay.
+The toolchain tarball is split into ~700 MB chunks and the data image into chunks of the same size: each becomes one layer, so a mirror or relay that cannot carry a multi-GB layer never has to. The data image excludes the project's own build output, `.git`, and the intermediate `.c`/`.trace` files; the `.olean`, `.olean.server`, `.olean.private`, `.ilean` and `.ir` files are all needed when a module is imported, so they stay.
 
 Pushing an image to a private registry, optionally with a relay in between:
 
 ```bash
 # on a host with docker, a fast path to the destination registry, and credentials in env
 SRC=user/repo:tag DST_REGISTRY=registry.example.com DST_NAMESPACE=team/lean \
-DST_USER=... DST_PASSWORD=... scripts/push-image.sh
+scripts/push-image.sh
 
 # same, with retries and a stall watchdog
-SRC=... DST_REGISTRY=... DST_NAMESPACE=... scripts/relay-supervisor.sh
+SRC=user/repo:tag DST_REGISTRY=registry.example.com DST_NAMESPACE=team/lean \
+scripts/relay-supervisor.sh
 ```
 
-`MIRROR` selects the Docker Hub mirror to pull through (default `docker.1ms.run`; set
-`docker.io` when the host reaches Docker Hub directly). Credentials are never written to
-disk by these scripts.
+`MIRROR` selects the Docker Hub mirror to pull through (default `docker.1ms.run`; set `docker.io` when the host reaches Docker Hub directly). Credentials are never written to disk by these scripts.
 
 ## Staging data on the PVC
 
@@ -189,18 +153,14 @@ disk by these scripts.
 <DATA_DIR>/project.dlake   the DAG
 ```
 
-Building the tars inside the cluster, from an image, avoids copying gigabytes over the
-network path from the machine that holds the project. Pods then only read two sequential
-tars from the PVC instead of walking tens of thousands of files over NFS.
+Building the tars inside the cluster, from an image, avoids copying gigabytes over the network path from the machine that holds the project. Pods then only read two sequential tars from the PVC instead of walking tens of thousands of files over NFS.
 
 ```bash
 NAME=migrate-image IMAGE=<data-image> PVC=<pvc> NAMESPACE=<ns> DATA_DIR=/stage/proj \
   scripts/render.sh k8s/migrate.yaml | kubectl apply -f -
 ```
 
-`packages.tar` must be unpacked into a **real** `.lake/packages` directory. The `.dlake`
-fingerprint hashes every `.lean` under the project, packages included; a symlink to the
-packages changes the fingerprint and `dlake build` refuses the run.
+`packages.tar` must be unpacked into a **real** `.lake/packages` directory. The `.dlake` fingerprint hashes every `.lean` under the project, packages included; a symlink to the packages changes the fingerprint and `dlake build` refuses the run.
 
 ## Running a build
 
@@ -216,25 +176,15 @@ NAME=run1 scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
 TEMPLATE=k8s/run-v4.yaml RUN_PREFIX=run1 scripts/driver.sh
 ```
 
-Each pod's scratch holds the unpacked sources and packages plus every module artifact the
-peer accumulates: for the largest project tested (60,475 modules) a peer reached **~60 GiB**
-of scratch, so the pod asks for `ephemeral-storage` and its `emptyDir` is sized to match. Two peers on one node die from
-the kubelet's ephemeral-storage eviction, which is why the Job sets a required
-`podAntiAffinity` across nodes. The `goatscaler.kubernetes.io/safe-to-evict: "false"`
-annotation keeps the cluster autoscaler from reclaiming a node under a running peer; it
-does not protect against the cloud provider reclaiming spot instances, nor against kubelet
-evicting a pod for real disk or memory pressure.
+Each pod's scratch holds the unpacked sources and packages plus every module artifact the peer accumulates: for the largest project tested (60,475 modules) a peer reached **~60 GiB** of scratch, so the pod asks for `ephemeral-storage` and its `emptyDir` is sized to match. Two peers on one node die from the kubelet's ephemeral-storage eviction, which is why the Job sets a required `podAntiAffinity` across nodes. The `goatscaler.kubernetes.io/safe-to-evict: "false"` annotation keeps the cluster autoscaler from reclaiming a node under a running peer; it does not protect against the cloud provider reclaiming spot instances, nor against kubelet evicting a pod for real disk or memory pressure.
 
 ## Monitoring
 
-`scripts/monitor.sh` polls the latest job of a prefix and prints a line when the pod states
-or (if the PVC is mounted at `TRACE_ROOT`) the built-module count changes; it exits when the
-job completes or fails.
+`scripts/monitor.sh` polls the latest job of a prefix and prints a line when the pod states or (if the PVC is mounted at `TRACE_ROOT`) the built-module count changes; it exits when the job completes or fails.
 
 ## Simulator
 
-Before a real run, the scale can be checked with the simulator, which models protocol v4
-as one core per module and no network cost:
+Before a real run, the scale can be checked with the simulator, which models protocol v4 as one core per module and no network cost:
 
 ```bash
 cargo build --release -p dlake-sim
@@ -242,6 +192,4 @@ target/release/dlake-sim PROJECT.dlake --protocol 4 --pods 16 --slots 4
 target/release/dlake-sim PROJECT.dlake --protocol 4 --slots 4 --sweep 8,16,32,64
 ```
 
-For the 60,475-module project the simulator predicted 46.65 busy cores of 64 at 16 pods x
-4 slots, and the cluster run measured 46.02; makespan 11.9 ks predicted against 12.1 ks
-measured when it was told the measured 6.98 G/s per slot.
+For the 60,475-module project the simulator predicted 46.65 busy cores of 64 at 16 pods x 4 slots, and the cluster run measured 46.02; makespan 11.9 ks predicted against 12.1 ks measured when it was told the measured 6.98 G/s per slot.

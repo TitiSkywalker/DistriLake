@@ -9,8 +9,7 @@ Lean project is modeled as a DAG `G = (V, E)`, where each graph node `v` is a Le
 
 Lean's compiler `lean` can compile module `v` given `b(u)` for every module `u` that `v` imports, directly or transitively. Lean loads the whole import closure. We therefore split work among nodes, collect the bundles, and sync bundles among all nodes.
 
-The DAG itself can be parsed from the `import` header of each module.
-If we have a full build or profile beforehand, then the costs `w(v)` and `s(v)` are known.
+The DAG itself can be parsed from the `import` header of each module. If we have a full build or profile beforehand, then the costs `w(v)` and `s(v)` are known.
 
 Earlier centralized protocols (the manager-and-worker designs called v1, v2 and v3) are no longer part of the system. Their implementation and a description of their rules are kept in [`../archive/centralized-v1-v3/ARCHIVE.md`](../archive/centralized-v1-v3/ARCHIVE.md).
 

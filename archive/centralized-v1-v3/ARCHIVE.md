@@ -4,7 +4,7 @@ This directory keeps the three centralized protocols that preceded the current P
 were removed from the active implementation on 2026-12-15. The project now ships a single
 protocol, P2P, which was previously called protocol v4.
 
-The active design is [`../../theory/protocol.md`](../../theory/protocol.md); the current
+The active design is [`../../doc/protocol.md`](../../doc/protocol.md); the current
 implementation is `distrilake-rs/crates/dlake-protocols/src/p2p.rs`. This archive is kept for
 history and for the ideas in the earlier protocols. It is not part of the Cargo workspace and
 is not expected to build from this directory.

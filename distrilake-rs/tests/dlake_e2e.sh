@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end of the `dlake profile|check|build` API (theory/design.md) on tests/fixture, one
+# End-to-end of the `dlake profile|check|build` API (doc/interface.md) on tests/fixture, one
 # host, real lean: the P2P protocol with 3 peers, the trace merge (every peer ends with all
 # peers' records), a stale .dlake, and the --no-cost warning.
 set -euo pipefail
@@ -18,7 +18,7 @@ grep -q '"has_costs": false' $T/toy.dlake || fail "profile did not record --no-c
 echo "profile: $(python3 -c "import json;d=json.load(open('$T/toy.dlake'));print(len(d['modules']),'modules',d['fingerprint'])")"
 
 # run the same subcommand in every node dir, concurrently; 0 iff all succeeded
-all() { # all SUB DIR...
+all() { # all SUB DIRS
   local sub=$1; shift
   local pids=() rc=0
   for d in "$@"; do

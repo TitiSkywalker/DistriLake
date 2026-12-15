@@ -2,8 +2,9 @@
 # Render a manifest template: replace every __PLACEHOLDER__ with the value of the same
 # environment variable, and fail if any placeholder is left. Prints the rendered YAML.
 #
-#   NAME=myrun IMAGE=... PEERS=16 SLOTS=4 PVC=shared-storage DATA_DIR=/stage/proj \
-#   SECRET_KEY=... scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
+#   NAME=myrun IMAGE=registry.example.com/dlake:v1 PEERS=16 SLOTS=4 \
+#   PVC=shared-storage DATA_DIR=/stage/proj SECRET_KEY=shared-secret \
+#   scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
 set -euo pipefail
 T="${1:?usage: render.sh TEMPLATE}"
 OUT=$(cat "$T")

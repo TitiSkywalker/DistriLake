@@ -5,13 +5,13 @@
 //! merges the files of one run into the event file the visualizers read (`viz/timeline.py`,
 //! `viz/video.py`), in the vocabulary of the earlier prototype:
 //!
-//!   {"ev":"run","protocol":"p2p","nodes":["n1",...],"slots":{"n1":8,...},"modules":M,"t":0}
-//!   {"ev":"claim","m":v,"node":"n3","t":..}          compile of v starts on its builder
-//!   {"ev":"put","m":v,"node":"n3","bytes":..,"build_s":..,"rc":0,
-//!    "t_up0":..,"t":..}                              b(v) leaves the builder (t_up0 .. t)
-//!   {"ev":"get","m":v,"node":"n2","bytes":..,"t":..,"t_end":..}
-//!                                                   b(v) sent to n2 (t) .. installed there (t_end)
-//!   {"ev":"finish","ok":true,"t":..}
+//!   {"ev":"run","protocol":"p2p","nodes":["n1","n2"],"slots":{"n1":8,"n2":8},"modules":2,"t":0}
+//!   {"ev":"claim","m":"A","node":"n1","t":0.5}       compile of A starts on its builder
+//!   {"ev":"put","m":"A","node":"n1","bytes":1234,"build_s":0.4,"rc":0,
+//!    "t_up0":0.9,"t":0.9}                            b(A) leaves the builder
+//!   {"ev":"get","m":"A","node":"n2","bytes":1234,"t":1.0,"t_end":2.2}
+//!                                                   b(A) sent to n2 (t), installed there (t_end)
+//!   {"ev":"finish","ok":true,"t":3.0}
 //!
 //! `t` is seconds since the earliest `run` record. There is no store: put = b(v) is ready on
 //! the builder, get = the builder's send to that peer.

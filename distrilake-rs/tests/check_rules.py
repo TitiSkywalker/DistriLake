@@ -1,4 +1,4 @@
-"""Check a finished P2P run against the rules of theory/protocol.md from its event logs.
+"""Check a finished P2P run against the rules of doc/protocol.md from its event logs.
 
 usage: check_rules.py RUNDIR NMODS N     (n<i>.jsonl only)
 """

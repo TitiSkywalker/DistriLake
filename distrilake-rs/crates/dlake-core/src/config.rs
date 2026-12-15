@@ -1,10 +1,10 @@
-//! The per-node `config.toml` of `dlake check` and `dlake build` (theory/design.md). There is
+//! The per-node `config.toml` of `dlake check` and `dlake build` (doc/interface.md). There is
 //! one protocol, P2P: every node is a peer with a 1-based id and the same address list.
 //!
 //! ```toml
 //! id = 1                            # 1-based node id, 1..=N
 //! worker_addr = ["10.0.0.2:8765"]   # every node's address, index order (own entry = bind)
-//! secret_key = "..."                # optional shared secret (not encryption)
+//! secret_key = "shared-secret"      # optional shared secret (not encryption)
 //!
 //! lean_project = "/path/to/project"
 //! lean_dag = "/path/to/project.dlake"
@@ -62,7 +62,7 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let raw: Raw = toml::from_str(&text)
             .with_context(|| format!("{}: not a valid config", path.display()))?;
-        // groups of nodes that share one disk (theory/protocol.md, "One Shortcut: Shared Disk")
+        // groups of nodes that share one disk (doc/protocol.md, "One Shortcut: Shared Disk")
         let supernodes = match raw.supernode {
             None => Supernodes::implicit(),
             Some(groups) => Supernodes::new(groups).with_context(|| path.display().to_string())?,
@@ -120,7 +120,7 @@ impl Config {
     }
 }
 
-/// Groups of nodes that share one disk (theory/protocol.md, "One Shortcut: Shared Disk").
+/// Groups of nodes that share one disk (doc/protocol.md, "One Shortcut: Shared Disk").
 ///
 /// A missing `supernode` key — or a partition into single nodes — is the implicit form: every
 /// node on its own. Groups are canonicalised (members ascending, groups by first member), so

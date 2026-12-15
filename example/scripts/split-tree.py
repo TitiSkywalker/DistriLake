@@ -8,12 +8,12 @@ is a directory laid out like `/`, and the Dockerfile copies them with
 
 Files are hard-linked, so staging a multi-GB tree costs no extra disk.
 
-usage: split-tree.py SRC DEST PREFIX [MAX_MB] [--exclude PATTERN ...]
+usage: split-tree.py SRC DEST PREFIX [MAX_MB] [--exclude PATTERN]
   SRC     tree to split
-  DEST    output directory (wiped), gets chunk00/, chunk01/, ...
+  DEST    output directory (wiped), gets numbered chunk directories
   PREFIX  path prefix inside the image, e.g. opt/lean
   MAX_MB  target chunk size in MB (default 700)
-  --exclude PATTERN   skip paths containing PATTERN (e.g. .lake/build)
+  --exclude PATTERN   skip paths containing PATTERN (repeatable, e.g. .lake/build)
 """
 import os
 import shutil

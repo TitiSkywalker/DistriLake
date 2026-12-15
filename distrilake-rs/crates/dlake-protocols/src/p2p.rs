@@ -1,4 +1,4 @@
-//! The P2P protocol: Distributed Weighted Scheduling (theory/protocol.md). No manager; all of
+//! The P2P protocol: Distributed Weighted Scheduling (doc/protocol.md). No manager; all of
 //! this protocol is in this file.
 //!
 //! N workers, indices 1..N, fully connected (worker i dials every j < i). Each worker:

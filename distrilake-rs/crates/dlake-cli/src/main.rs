@@ -1,4 +1,4 @@
-//! distrilake: distributed Lean builds with the P2P protocol of theory/protocol.md.
+//! distrilake: distributed Lean builds with the P2P protocol of doc/protocol.md.
 //!
 //! The command line is declared with clap: `distrilake <SUBCOMMAND> --help` documents every
 //! subcommand and option, and this comment is the overview.
@@ -7,7 +7,7 @@
 //! w(v), the instructions to compile each module (`--costs COSTS.json`).
 //!
 //! User-facing API:
-//!   distrilake profile PROJECT [--out FILE] [--no-cost] [--jobs J] ...
+//!   distrilake profile PROJECT [OPTIONS]
 //!   distrilake check CONFIG.toml
 //!   distrilake build CONFIG.toml
 //!
@@ -20,15 +20,15 @@
 //!     in dependency order, J compiles at a time (default 1), into the workspace's .lake/build.
 //!
 //!   distrilake peer --root DIR --dag DAG.json --costs W.json --node I
-//!                   --peers ADDR1,ADDR2,... [--n JOBS] [--lean PATH] [--events E.jsonl]
+//!                   --peers ADDR1,ADDR2 [--n JOBS] [--lean PATH] [--events E.jsonl]
 //!                   [--token T]
 //!   I is 1..N; --peers lists every peer's address in index order (own entry = listen address).
 //!
 //! DAG.json maps each module of the project's own libraries to its imports:
 //!   {"P": ["P.A", "P.B"], "P.A": [], "P.B": []}
-//! (the form {"P": {"deps": [...]}} is accepted too; `distrilake dag` writes the first form).
+//! (the form {"P": {"deps": ["P.A", "P.B"]}} is accepted too; `distrilake dag` writes the first form).
 //! Traces: --trace FILE writes that node's trace; merge one run's node traces with
-//!   distrilake trace OUT.jsonl PEER_TRACE...
+//!   distrilake trace OUT.jsonl PEER_TRACES
 //! and render OUT.jsonl with viz/timeline.py and viz/video.py (see src/trace.rs).
 //!
 //! COSTS.json maps the same modules to w(v) (instructions), e.g. from an earlier build; every
@@ -168,12 +168,7 @@ struct PeerArgs {
     #[arg(long, value_name = "I")]
     node: usize,
     /// every peer's address, in index order
-    #[arg(
-        long,
-        value_name = "ADDR1,ADDR2,...",
-        value_delimiter = ',',
-        required = true
-    )]
+    #[arg(long, value_name = "ADDRS", value_delimiter = ',', required = true)]
     peers: Vec<String>,
     /// places this peer may hold (default 8)
     #[arg(long, value_name = "JOBS")]
@@ -223,14 +218,14 @@ struct ProfileArgs {
 
 #[derive(Args)]
 struct CheckArgs {
-    /// this node's config (theory/design.md)
+    /// this node's config (doc/interface.md)
     #[arg(value_name = "CONFIG.toml")]
     config: PathBuf,
 }
 
 #[derive(Args)]
 struct BuildArgs {
-    /// this node's config (theory/design.md)
+    /// this node's config (doc/interface.md)
     #[arg(value_name = "CONFIG.toml")]
     config: PathBuf,
 }
@@ -380,7 +375,7 @@ fn peer_cmd(a: PeerArgs) -> Result<()> {
     )
 }
 
-// ---- dlake: the user-facing API of theory/design.md --------------------------------------
+// ---- dlake: the user-facing API of doc/interface.md --------------------------------------
 
 struct Inputs {
     ws: workspace::Workspace,

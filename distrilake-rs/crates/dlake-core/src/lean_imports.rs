@@ -1,6 +1,6 @@
 //! Import edges read by Lean's own parser (`Parser.parseHeader` + `headerToImports`), the
 //! method Treant uses in `treant/lean/DumpImports.lean`. One process handles a whole batch:
-//! the file list goes in on stdin, a JSON object `{path: [module, ...]}` comes out, and a file
+//! the file list goes in on stdin, a JSON object `{path: [module, module]}` comes out, and a file
 //! whose header does not parse maps to `null` (the caller still has its scanner for that file).
 //!
 //! This accepts every header form Lean accepts — `public import` lists continued on the next

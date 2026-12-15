@@ -13,10 +13,10 @@ This generates the `.dlake` file that the system recognizes:
 
 ```
 {"version": 2,
- "fingerprint": "…",            # everything the build depends on: the project's sources, lakefile/manifest/toolchain, and the dependency packages
+ "fingerprint": "<blake3 hex>", # everything the build depends on: the project's sources, lakefile/manifest/toolchain, and the dependency packages
  "has_costs": true,
- "modules": {"A": ["A.B"], …},  # the DAG: module -> direct imports
- "costs":   {"A": 123456, …}}   # w(v), instructions
+ "modules": {"A": ["A.B"], "A.B": []},       # the DAG: module -> direct imports
+ "costs":   {"A": 123456, "A.B": 78901}}     # w(v), instructions
 ```
 
 If the project is too large to profile, we could run with `--no-cost` flag and only store DAG. In this case, `w(v)` is set to 1 for all modules by default. The P2P protocol then warns at startup, because weighted scheduling has nothing to weigh.
@@ -28,9 +28,9 @@ Each machine runs DistriLake and communicates with other machines, forming a pee
 id = 1                     # 1-based peer index, 1..N
 n = 8                      # jobs per peer
 
-worker_addr = [...]        # every peer's address, index order
-supernode = [[...], ...]   # supernode groups
-secret_key = "..."         # authentication
+worker_addr = ["10.0.0.1:8765", "10.0.0.2:8765"]  # every peer's address, index order
+supernode = [[1, 2]]                                # supernode groups
+secret_key = "shared-secret"                        # authentication
 
 lean_project = "/path/to/project"
 lean_dag = "/path/to/project.dlake"

@@ -4,7 +4,7 @@
 # and, when the registry needs it, credentials in the environment; never store them.
 #
 #   SRC=user/repo:tag DST_REGISTRY=registry.example.com DST_NAMESPACE=team/lean \
-#   DST_USER=... DST_PASSWORD=... scripts/push-image.sh
+#   scripts/push-image.sh
 #
 # environment:
 #   SRC             Docker Hub image, e.g. user/repo:tag

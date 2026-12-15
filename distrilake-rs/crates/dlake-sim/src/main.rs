@@ -153,7 +153,7 @@ fn load_dag(path: &PathBuf) -> Dag {
             );
         }
     } else if let Value::Object(mods) = &v {
-        // legacy dag.json: {name: {"deps": [...], "seconds"|"instr": w}}
+        // legacy dag.json: {name: {"deps": ["A"], "seconds"|"instr": w}}
         let index: BTreeMap<&str, usize> = mods
             .keys()
             .enumerate()

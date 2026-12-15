@@ -3,7 +3,7 @@
 # (k8s/migrate.yaml). Sources and .lake/packages go in; the project's own .lake/build and
 # .git stay out.
 #
-# usage: build-data-image.sh <project-dir> <dlake-file> <out-tag> [extra split-tree args...]
+# usage: build-data-image.sh <project-dir> <dlake-file> <out-tag> [extra split-tree args]
 #   e.g. build-data-image.sh ~/projects/myproj ~/projects/myproj.dlake myproj-data:v1
 #        extra args are passed to split-tree.py, e.g. --exclude-suffix .c
 # environment: WORK = scratch dir (default ./.build/data), MAX_MB = chunk size (700)

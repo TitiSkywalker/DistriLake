@@ -3,7 +3,7 @@
 //! Outputs follow Lake's layout, so a finished workspace is a normal Lake build directory:
 //!   <root>/.lake/build/lib/lean/A/B.olean (+ .olean.private / .olean.server), .ilean
 //!   <root>/.lake/build/ir/A/B.c
-//! Imports of the project's dependencies (Mathlib, ...) are found through LEAN_PATH, built
+//! Imports of dependency packages such as Mathlib are found through LEAN_PATH, built
 //! from <root>/.lake/packages/*/.lake/build/lib/lean (prebuilt on every node).
 
 use std::path::{Path, PathBuf};
@@ -404,7 +404,7 @@ fn array_body(at: &str) -> Option<String> {
     None
 }
 
-/// Entries of a `#[...]` array, split on top-level commas.
+/// Entries of a bracketed array, split on top-level commas.
 fn split_entries(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn perf_counts() {
-        let ok = "# started on ...\n\n161871,,instructions:u,411350,100.00,,\n613888,,instructions:k,411350,100.00,,\n";
+        let ok = "# started on perf\n\n161871,,instructions:u,411350,100.00,,\n613888,,instructions:k,411350,100.00,,\n";
         assert_eq!(parse_perf(ok), (Some(161871), Some(613888)));
         let unsupported = "<not supported>,,instructions:u,0,100.00,,\n<not supported>,,instructions:k,0,100.00,,\n";
         assert_eq!(parse_perf(unsupported), (None, None));

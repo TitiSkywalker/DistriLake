@@ -3,7 +3,8 @@
 # corrupt blobs, and sometimes stall mid-layer for tens of minutes; a retry keeps the layers
 # that already arrived.
 #
-#   SRC=user/repo:tag DST_REGISTRY=... DST_NAMESPACE=... ATTEMPTS=8 scripts/relay-supervisor.sh
+#   SRC=user/repo:tag DST_REGISTRY=registry.example.com DST_NAMESPACE=team/lean \
+#   ATTEMPTS=8 scripts/relay-supervisor.sh
 #
 # A stall is "no new output for STALL_SECS"; the supervisor then kills the pull and retries.
 set -uo pipefail

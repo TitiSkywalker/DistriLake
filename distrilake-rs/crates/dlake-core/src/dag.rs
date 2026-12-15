@@ -1,10 +1,10 @@
 //! The module DAG G = (V, E), an input of the system (`--dag DAG.json`).
 //!
 //! An edge (u, v) means v imports u. Only modules of the project's own libraries are
-//! vertices; imports of dependencies (Mathlib, ...) are prebuilt on every node.
+//! vertices; imports from dependency packages such as Mathlib are prebuilt on every node.
 //!
-//! DAG.json maps every module to its imports: `{"A.B": ["A.C", ...], ...}`; the form
-//! `{"A.B": {"deps": [...]}, ...}` (other keys ignored) is accepted too. `distrilake dag`
+//! DAG.json maps every module to its imports: `{"A.B": ["A.C"], "A.C": []}`; the form
+//! `{"A.B": {"deps": ["A.C"]}}` (other keys ignored) is accepted too. `distrilake dag`
 //! writes this file from the sources' `import` headers.
 
 use std::collections::{BTreeMap, BTreeSet};

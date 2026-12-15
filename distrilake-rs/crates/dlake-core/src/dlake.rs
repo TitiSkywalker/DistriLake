@@ -1,13 +1,13 @@
-//! The `.dlake` input file and `distrilake profile` (theory/design.md).
+//! The `.dlake` input file and `distrilake profile` (doc/interface.md).
 //!
 //! A `.dlake` file is what `distrilake build` reads on every node: the project's DAG, w(v), and the
 //! fingerprint of the project those were made from. JSON:
 //!
 //!   {"version": 2,
-//!    "fingerprint": "…",            project + packages + toolchain, see `fingerprint`
+//!    "fingerprint": "<blake3 hex>",  project + packages + toolchain, see `fingerprint`
 //!    "has_costs": true,             false when profiled with --no-cost (w(v) = 1)
-//!    "modules": {"A": ["A.B"], …},  the DAG: module -> its direct imports
-//!    "costs":   {"A": 123456, …}}   w(v), instructions
+//!    "modules": {"A": ["A.B"], "A.B": []},   the DAG: module -> its direct imports
+//!    "costs":   {"A": 123456, "A.B": 78901}} w(v), instructions
 //!
 //! `distrilake check` recomputes the fingerprint and refuses a `.dlake` made from a different
 //! project, so a stale DAG or stale w(v) cannot silently reach a build.

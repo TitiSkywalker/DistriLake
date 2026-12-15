@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end with real lean on tests/fixture (7 modules) and tests/wide (18), one host, for the
-# P2P protocol of theory/protocol.md. Inputs per run: the project, its DAG (`distrilake dag`)
+# P2P protocol of doc/protocol.md. Inputs per run: the project, its DAG (`distrilake dag`)
 # and w(v). Each run is checked against the doc's rules from its event logs
 # (tests/check_rules.py), not just "it finished".
 set -eu

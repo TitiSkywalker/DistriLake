@@ -2,8 +2,8 @@
 
 Each module is one dot: x is its dependency depth (longest import chain, so a module sits one
 column right of its deepest dependency) and y is its order within that layer after barycentre
-untangling, the layout Treant's topology map uses. A dot is grey while pending, bright while
-its compile runs, white for `--flash` build-seconds once it is compiled, then the colour of
+untangling, the layout Treant's topology map uses. A dot is light grey while pending, dark
+while its compile runs and for `--flash` build-seconds after it finishes, then the colour of
 the node that built it. Edges are the imports; they are drawn once, faintly, and never move.
 
 usage: topology.py TRACE.jsonl DAG.json OUT.mp4 [--speed 10] [--fps 30] [--flash 6] [--start 0]
@@ -23,13 +23,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1920, 1080
-SURFACE = (26, 26, 25)
-PANEL = (36, 36, 34)
-INK = (240, 239, 236)
-INK2 = (195, 194, 183)
-MUTED = (120, 119, 112)
-PENDING = (58, 58, 54)
-EDGE = (44, 44, 41)
+SURFACE = (252, 252, 251)
+PANEL = (233, 232, 227)
+INK = (11, 11, 11)
+INK2 = (82, 81, 78)
+MUTED = (138, 137, 132)
+PENDING = (198, 197, 191)
+EDGE = (224, 223, 218)
 SERIES = [
     "#3987e5",
     "#d95926",
@@ -57,7 +57,7 @@ def font(size, bold=False):
 
 
 def deps_of(d):
-    """A module's imports: a list, or the DAG.json form {"deps": [...], ...}."""
+    """A module's imports: a list, or the DAG.json form {"deps": ["A"]}."""
     if isinstance(d, dict):
         return d.get("deps", [])
     return d
@@ -138,7 +138,7 @@ def dot(img, x, y, r, color):
 
 def clear(img, x, y, r):
     x, y = int(round(x)), int(round(y))
-    img[max(0, y - r) : y + r + 1, max(0, x - r) : x + r + 1] = PANEL
+    img[max(0, y - r) : y + r + 1, max(0, x - r) : x + r + 1] = SURFACE
 
 
 def main():
@@ -171,6 +171,7 @@ def main():
     colors = {n: rgb(SERIES[i % len(SERIES)]) for i, n in enumerate(names)}
     total = len(nodes)
     end_t = max(p["t"] for p in put.values()) + 2
+    when = "simulated" if run.get("simulated") else "wall"
     if a.title is None:
         a.title = (
             f"DistriLake protocol {run.get('protocol', '?')} topology: "
@@ -237,7 +238,7 @@ def main():
         if frac > 0:
             d.rounded_rectangle((330, 92, 330 + max(8, int(1130 * frac)), 124), 4, fill=INK2)
         d.text((1476, 92), f"{bi:,} / {total:,}  ({frac:.0%})", font=f_big, fill=INK)
-        d.text((40, 132), f"t = {t:6.1f} s simulated", font=f_mid, fill=INK2)
+        d.text((40, 132), f"t = {t:6.1f} s {when}", font=f_mid, fill=INK2)
         d.text(
             (330, 132),
             "x = dependency depth (longest import chain); y = barycentre order within the layer",
@@ -246,8 +247,8 @@ def main():
         )
         d.text(
             (40, H - 44),
-            "One dot per module: grey pending, bright compiling, white just compiled, then the "
-            "builder's colour. Edges are imports, drawn from dependencies to importers.",
+            "One dot per module: light grey pending, dark active, then its builder's colour. "
+            "Edges are imports, drawn from dependencies to importers.",
             font=f_small,
             fill=MUTED,
         )
