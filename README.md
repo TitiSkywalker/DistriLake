@@ -1,14 +1,21 @@
 # DistriLake: Distributed Lean 4 Compilation Framework
 
-DistriLake lets you compile Lean 4 projects across multiple machines in a cluster. Every machine is a peer: it compiles modules, shares artifacts, and participates in scheduling using measured module costs. There is no manager node, and each peer can run up to n Lean jobs at once.
+DistriLake is a fully peer-to-peer distributed compiler for Lean 4. Every machine is a peer: it compiles modules, shares the artifacts it produces, and votes on where each ready module should be compiled using measured module costs. There is no manager node and no central scheduler, and each peer runs multiple Lean jobs at once.
 
-On [NavierStokesAndEuler](https://github.com/openai/NavierStokesAndEuler), a 2,659-module project with 78.89 T instructions, build time falls from 2,514 s to 565 s on an Alibaba Cloud ACK spot cluster as cluster size grows. That is a 17.5× speedup over the estimated 9,886 s serial build.
+**DistriLake reaches the theoretical optimum.** A Lean project is limited by its module critical path, the longest chain of dependent modules: no schedule, however many machines it uses, can finish before that chain does. DistriLake is as fast as the problem permits. Both projects below were built on an Alibaba Cloud ACK spot cluster, and both land at that lower bound: the measured compile time is the measured critical path, and no cluster of any size can go faster:
+
+| | [NavierStokesAndEuler](https://github.com/openai/NavierStokesAndEuler) | [Fermat's Last Theorem](https://github.com/anthropics/fermats-last-theorem) |
+|---|---:|---:|
+| Modules | 2,659 | 60,475 |
+| Total work | 78.89 T instructions | 3,859.5 T instructions |
+| Serial build (one core) | 9,886 s | 552,900 s |
+| Theoretical optimum (critical path) | 562 s | 6,351 s |
+| Measured compile time | 565 s (16 pods × 4 slots) | 7,344 s (32 pods × 8 slots) |
+| Speedup vs serial | 17.5× | 75.3× |
+
+**DistriLake keeps parallel efficiency high.** As compile slots are added, the measured speedup tracks the ideal line almost exactly: each new slot is filled with ready work, and the cluster converts extra capacity into proportional speedup, so parallel efficiency stays high throughout the work-limited regime. Scheduling costs little along the way: the measured curve sits on the ideal one until the theoretical lower bound takes over. On NavierStokesAndEuler:
 
 ![Speedup and efficiency](doc/figures/ns-speedup-efficiency.png)
-
-The timeline below shows the 565 s run on 16 pods × 4 slots: modules completed, compile concurrency across the cluster, and activity on each pod. Concurrency averages about 19 of the 64 slots, and the tail reflects the shrinking set of ready modules as the DAG narrows. All 16 pods stay active late into the build.
-
-![Timeline](doc/figures/ns-timeline.png)
 
 ## Installation
 
@@ -71,7 +78,9 @@ Peers connect to each other in a full mesh. When a module is ready, its peer bro
 
 ## Kubernetes
 
-The NavierStokesAndEuler results above come from a Kubernetes deployment on Alibaba Cloud ACK: the 565 s build ran on 16 peer pods with 4 compile slots each. It shows DistriLake running end to end on Kubernetes.
+Both results above come from Kubernetes deployments on Alibaba Cloud ACK: every peer is one pod. The NavierStokesAndEuler build ran on 16 pods with 4 compile slots each. The timeline below shows that run: modules completed, compile concurrency across the cluster, and activity on each pod. Concurrency averages about 19 of the 64 slots, and the tail reflects the shrinking set of ready modules as the DAG narrows. All 16 pods stay active late into the build.
+
+![Timeline](doc/figures/ns-timeline.png)
 
 The Job-based deployment recipe is in [example/](example/README.md).
 

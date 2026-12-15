@@ -1,71 +1,78 @@
-# API Interface
+# DistriLake interface
 
-DistriLake runs `lake build` across multiple host machines, and coordinates them using the P2P network protocol. The mathematical model and protocol are defined inside `protocol.md`. This document describes the user API interface that actually runs the system.
+DistriLake compiles a Lean project across a cluster using its P2P protocol. The protocol model is in [protocol.md](protocol.md); this document covers the commands and configuration used to profile a project, configure peers, and run a build.
 
-## Preparation
-As described in the protocol document, each Lean project is a DAG, and the DAG guides the scheduling of peers. Therefore, before works are distributed across machines, we need this DAG and `w(v)` to be pre-computed. In reality, this is first done by a volunteer with a strong machine. The volunteer runs DistriLake profiler on the whole Lean project and saves global DAG, which can be distributed and utilized for future runs.
+## Profile the project
+
+DistriLake schedules work from the project's module DAG and each module's compile cost $w(v)$. Profile the project once on a machine that can build it, then distribute the resulting .dlake file:
 
 ```bash
-dlake profile /path/to/project
+distrilake profile /path/to/project
 ```
 
-This generates the `.dlake` file that the system recognizes:
+The command writes a .dlake file with this structure:
 
-```
+```jsonc
 {"version": 2,
- "fingerprint": "<blake3 hex>", # everything the build depends on: the project's sources, lakefile/manifest/toolchain, and the dependency packages
+ "fingerprint": "<blake3 hex>", # project sources, lakefile, manifest, toolchain, and dependency packages
  "has_costs": true,
  "modules": {"A": ["A.B"], "A.B": []},       # the DAG: module -> direct imports
  "costs":   {"A": 123456, "A.B": 78901}}     # w(v), instructions
 ```
 
-If the project is too large to profile, we could run with `--no-cost` flag and only store DAG. In this case, `w(v)` is set to 1 for all modules by default. The P2P protocol then warns at startup, because weighted scheduling has nothing to weigh.
+If measuring module costs is too expensive, pass --no-cost to store only the DAG. All costs $w(v)$ then default to 1, and peers warn at startup that weighted scheduling has no cost information.
 
-## Cluster Compilation
-Each machine runs DistriLake and communicates with other machines, forming a peer-to-peer network. When starting DistriLake, each node reads from a config file containing necessary information:
+## Configure peers
+
+Each peer runs DistriLake and connects to every other peer in a full mesh. On startup it reads a config.toml with these fields:
 
 ```toml
 id = 1                     # 1-based peer index, 1..N
-n = 8                      # jobs per peer
+n = 8                      # compile slots per peer
 
 worker_addr = ["10.0.0.1:8765", "10.0.0.2:8765"]  # every peer's address, index order
 supernode = [[1, 2]]                                # supernode groups
-secret_key = "shared-secret"                        # authentication
+secret_key = "shared-secret"                        # optional shared secret
 
 lean_project = "/path/to/project"
 lean_dag = "/path/to/project.dlake"
-save_trace = "/path/to/.dtrace"     # after the build, the merged trace of the run
+save_trace = "/path/to/.dtrace"     # merged trace written after the build
 ```
 
-An unknown key is an error, including the keys (`protocol`, `manager_addr`, `workers`, `listen`, `t`) of the earlier centralized protocols.
+Unknown keys are rejected, including the legacy centralized-protocol keys protocol, manager_addr, workers, listen, and t.
 
-Each node must start with the identical Lean project and DAG. DistriLake will test the connectivity of the network and the consistency of each peer's Lean project. Run the following command on all nodes:
+## Check and build
+
+Every peer must have an identical copy of the project, its prebuilt .lake/packages, and the .dlake file. Run the check on every peer to verify connectivity and matching inputs:
 
 ```bash
-dlake check config.toml
+distrilake check config.toml
 ```
 
-The check will fail for multiple reasons:
-- Bad network: node cannot be accessed.
-- Invalid node: node id collision, or secret key mismatch.
-- Inconsistent project: the Lean project fingerprints for all nodes do not match.
-- Broken DAG: the DAG information does not match current project.
+The check fails if:
 
-After the check passes, start the compilation process:
+- A peer is unreachable.
+- Two peers share an id, or their secret keys differ.
+- The project fingerprints differ.
+- The DAG does not match the current project.
+
+When the check passes, start the build on every peer:
 
 ```bash
-dlake build config.toml
+distrilake build config.toml
 ```
 
-When the process finishes, each peer has a fully built project locally. The trace is aggregated across all machines by an all-reduce after the build: every node sends its own records to every other peer and writes the merged trace to `save_trace`, so any peer of the run has the whole timeline for analysis and visualization.
+When the build finishes, every peer has a fully built project locally. Peers exchange their trace records and each writes the merged trace to save_trace, so every peer ends up with the full timeline.
 
-The run is fail-fast: a node that disconnects aborts the build with the reason, and the merge refuses to produce a partial trace. Currently there is no crash recovery or rejoin.
+Builds are fail-fast: if a peer disconnects, the build aborts and reports the error; no partial trace is written. There is no crash recovery or rejoin.
 
-## Application: Compilation on K8S Cluster
-As an example, compiling on a K8S cluster follows the following steps:
-1. Prepare the project and `.dlake` information locally. This includes fetching Mathlib cache and other necessary dependencies before normal `lake build`.
-2. Build Lean and `dlake` binary into Docker image, start the containers, and copy prepared data into each pod.
-3. Write `config.toml`, run checks and full compilation on the cluster.
-4. When it finishes, choose arbitrarily one container to fetch results and trace (every node holds the same merged trace).
+## Kubernetes
 
-Then we have a fully built project! We could visualize the timeline and watch the dynamic compilation video.
+On Kubernetes, run each peer as a pod. A typical workflow is:
+
+1. Prepare the project and its .dlake file locally, including the Mathlib cache and any other dependencies the build needs.
+2. Build the Lean toolchain and the distrilake binary into an image, start the peer pods, and copy the prepared data into each pod.
+3. Write config.toml on each pod, then run check and build across the cluster.
+4. When the build finishes, fetch the project and merged trace from any pod.
+
+The full Job-based recipe is in [example/](../example/README.md). The merged trace can be rendered as a timeline with [timeline.py](../distrilake-rs/viz/timeline.py).
