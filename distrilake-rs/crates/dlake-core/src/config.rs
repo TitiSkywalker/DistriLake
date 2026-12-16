@@ -62,7 +62,7 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let raw: Raw = toml::from_str(&text)
             .with_context(|| format!("{}: not a valid config", path.display()))?;
-        // groups of nodes that share one disk (doc/protocol.md, "One Shortcut: Shared Disk")
+        // groups of nodes that share one disk (doc/protocol.md, "Shared disk and supernodes")
         let supernodes = match raw.supernode {
             None => Supernodes::implicit(),
             Some(groups) => Supernodes::new(groups).with_context(|| path.display().to_string())?,
@@ -120,7 +120,7 @@ impl Config {
     }
 }
 
-/// Groups of nodes that share one disk (doc/protocol.md, "One Shortcut: Shared Disk").
+/// Groups of nodes that share one disk (doc/protocol.md, "Shared disk and supernodes").
 ///
 /// A missing `supernode` key — or a partition into single nodes — is the implicit form: every
 /// node on its own. Groups are canonicalised (members ascending, groups by first member), so

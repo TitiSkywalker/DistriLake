@@ -32,7 +32,7 @@ Sending every bundle over the network is costly: broadcasting one bundle to all 
 
 A supernode is a group of peers that share one disk. With supernodes, bundles are distributed as follows:
 
-- When a peer finishes module $v$, it sends $b(v)$ to the lowest-index peer in every other supernode. It also writes $b(v)$ to its own shared disk and notifies the peers in its supernode.
-- When a peer in another supernode receives $b(v)$, it writes $b(v)$ to its shared disk and notifies the peers in its supernode.
+- When a peer finishes module $v$, it sends $b(v)$ to the lowest-index peer in every other supernode and writes $b(v)$ to its own shared disk. It then notifies every other peer that did not receive $b(v)$ directly: the other members of its own supernode and the remaining members of every other supernode. A notification is a small message with no bundle bytes.
+- When a peer receives $b(v)$, it writes the bundle to its build directory on the shared disk. A peer that receives only a notification treats $b(v)$ as arrived once it is visible on its own shared disk, and reads it from there.
 
-Each peer still uses its local disk for compilation and copies bundles from the shared disk. This reduces network traffic without changing the scheduling protocol.
+Each peer compiles in its supernode's project directory and reads bundles from the shared disk, so a bundle is installed once per supernode and then serves every member. This reduces network traffic without changing the scheduling protocol: per module, the bundle crosses the network once per other supernode, while all other peers receive only a notification.

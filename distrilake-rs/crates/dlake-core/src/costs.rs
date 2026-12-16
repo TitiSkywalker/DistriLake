@@ -183,6 +183,69 @@ fn write_costs(out: &Path, costs: &BTreeMap<String, u64>) -> Result<()> {
     Ok(())
 }
 
+/// Rows of an earlier run that can be reused for this one: the module is in `dag`, the row
+/// recorded a successful compile, and the row's per-module hash still matches the module's
+/// source and compiler settings. Rows written before per-module hashes existed (`h` absent)
+/// are reused only when `whole_project_matches` says the file names this same project (the
+/// resume journal does; an events file carries no project key).
+fn reusable_rows(
+    ws: &Workspace,
+    dag: &Dag,
+    rows: &[serde_json::Value],
+    whole_project_matches: bool,
+    source: &Path,
+) -> BTreeMap<String, (u64, u64, f64)> {
+    let modules: BTreeSet<&str> = dag.modules.iter().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    let mut unproven = 0usize;
+    let mut foreign = 0usize;
+    for v in rows {
+        if v["rc"].as_i64() != Some(0) {
+            continue;
+        }
+        let Some(m) = v["m"].as_str() else {
+            continue;
+        };
+        if !modules.contains(m) {
+            foreign += 1;
+            continue;
+        }
+        let fresh = match v["h"].as_str() {
+            Some(h) => module_key(ws, m).as_deref() == Some(h),
+            // A hash-less row cannot be checked against this module, so it is reusable only
+            // when the file itself proves it belongs to this project.
+            None => whole_project_matches && v["h"].is_null(),
+        };
+        if !fresh {
+            if v["h"].as_str().is_none() {
+                unproven += 1;
+            }
+            continue;
+        }
+        let (u, k) = (
+            v["instr_u"].as_u64().unwrap_or(0),
+            v["instr_k"].as_u64().unwrap_or(0),
+        );
+        if u + k > 0 {
+            out.insert(m.to_string(), (u, k, v["seconds"].as_f64().unwrap_or(0.0)));
+        }
+    }
+    if unproven > 0 {
+        eprintln!(
+            "costs: ignoring {unproven} row(s) of {} written before per-module hashes existed: \
+             their source and settings cannot be checked",
+            source.display()
+        );
+    }
+    if foreign > 0 {
+        eprintln!(
+            "costs: ignoring {foreign} row(s) of {} for modules outside this DAG",
+            source.display()
+        );
+    }
+    out
+}
+
 /// Measure every module of `dag` and write COSTS.json to `cfg.out`. A module starts as soon as
 /// its imports are built, `cfg.jobs` compiles at a time (each `lean` may use several threads;
 /// instruction counts do not depend on how many compiles share the host).
@@ -200,13 +263,16 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
 
     // what an earlier, interrupted run already measured
     let mut resumed: BTreeMap<String, (u64, u64, f64)> = BTreeMap::new();
+    // A resume journal names the project it was made from in its header; an events file has no
+    // header, so without a matching one only rows with a per-module hash can be reused.
+    let header_matches = |path: &Path| match (&cfg.resume_key, key_of(path)) {
+        (Some(want), Some(have)) => *want == have,
+        (None, _) => true,
+        _ => false,
+    };
     if let Some(path) = &cfg.resume {
         // the global key only warns now: each row is verified against its own module
-        let same_inputs = match (&cfg.resume_key, key_of(path)) {
-            (Some(want), Some(have)) => *want == have,
-            (None, _) => true,
-            _ => false,
-        };
+        let same_inputs = header_matches(path);
         if path.exists() && !same_inputs {
             eprintln!(
                 "costs: {} was written for other inputs; keeping the modules whose source and \
@@ -215,45 +281,17 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
             );
         }
         if path.exists() {
-            for v in read_rows(path)? {
-                if v["rc"].as_i64() == Some(0) {
-                    // rows from before per-module keys carry no hash: trust them only when
-                    // the whole project fingerprint still matches
-                    let known = v["m"].as_str().unwrap_or_default().to_string();
-                    let fresh = match v["h"].as_str() {
-                        Some(h) => module_key(&ws, &known).as_deref() == Some(h),
-                        None => same_inputs,
-                    };
-                    if !fresh {
-                        continue;
-                    }
-                    let (u, k) = (
-                        v["instr_u"].as_u64().unwrap_or(0),
-                        v["instr_k"].as_u64().unwrap_or(0),
-                    );
-                    if u + k > 0 {
-                        resumed.insert(
-                            v["m"].as_str().unwrap().to_string(),
-                            (u, k, v["seconds"].as_f64().unwrap_or(0.0)),
-                        );
-                    }
-                }
+            let rows = read_rows(path)?;
+            for (m, v) in reusable_rows(&ws, dag, &rows, same_inputs, path) {
+                resumed.insert(m, v);
             }
         }
     }
     if let Some(path) = &cfg.resume_from {
-        for v in read_rows(path)? {
-            if v["rc"].as_i64() == Some(0) {
-                let (u, k) = (
-                    v["instr_u"].as_u64().unwrap_or(0),
-                    v["instr_k"].as_u64().unwrap_or(0),
-                );
-                if u + k > 0 {
-                    resumed
-                        .entry(v["m"].as_str().unwrap().to_string())
-                        .or_insert((u, k, v["seconds"].as_f64().unwrap_or(0.0)));
-                }
-            }
+        let whole = header_matches(path);
+        let rows = read_rows(path)?;
+        for (m, v) in reusable_rows(&ws, dag, &rows, whole, path) {
+            resumed.entry(m).or_insert(v);
         }
     }
 
@@ -446,5 +484,68 @@ mod resume_tests {
         assert_eq!(missing["C"], 1);
         assert!(ready.contains(&"B".to_string()));
         assert!(!ready.contains(&"A".to_string()));
+    }
+
+    /// A workspace with modules P and P.A, for the row-reuse tests.
+    fn workspace() -> (tempfile::TempDir, Workspace, Dag) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("lakefile.toml"),
+            "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("lean-toolchain"),
+            "leanprover/lean4:v4.34.0\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("P.lean"), "import P.A\n").unwrap();
+        std::fs::create_dir_all(d.path().join("P")).unwrap();
+        std::fs::write(d.path().join("P/A.lean"), "theorem a : True := trivial\n").unwrap();
+        let ws = Workspace::open(d.path(), Path::new("lean")).unwrap();
+        let dag = Dag::from_sources(&ws.src_root, &ws.libs, None).unwrap();
+        (d, ws, dag)
+    }
+
+    fn row(m: &str, u: u64, k: u64, h: Option<String>) -> serde_json::Value {
+        let mut v = json!({"m": m, "rc": 0, "instr_u": u, "instr_k": k, "seconds": 0.5});
+        if let Some(h) = h {
+            v["h"] = json!(h);
+        }
+        v
+    }
+
+    #[test]
+    fn a_row_is_reused_only_while_its_module_is_unchanged() {
+        let (_d, ws, dag) = workspace();
+        let rows = [row("P", 10, 5, module_key(&ws, "P"))];
+        let got = reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl"));
+        assert_eq!(got.get("P"), Some(&(10, 5, 0.5)));
+        // the same row is stale once the module's source changes
+        std::fs::write(ws.source("P"), "import P.A\n-- edited\n").unwrap();
+        let got = reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl"));
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn rows_without_a_hash_need_a_matching_project() {
+        let (_d, ws, dag) = workspace();
+        let rows = [row("P", 10, 5, None)];
+        // an events file carries no project key, so a hash-less row proves nothing
+        assert!(reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl")).is_empty());
+        // the resume journal's header matched this project
+        let journal = Path::new("p.dlake.partial.jsonl");
+        assert!(reusable_rows(&ws, &dag, &rows, true, journal).contains_key("P"));
+    }
+
+    #[test]
+    fn rows_for_other_modules_or_failed_compiles_are_ignored() {
+        let (_d, ws, dag) = workspace();
+        let foreign = [row("P.Z", 10, 5, module_key(&ws, "P"))];
+        assert!(reusable_rows(&ws, &dag, &foreign, true, Path::new("events.jsonl")).is_empty());
+        let mut failed = row("P", 10, 5, module_key(&ws, "P"));
+        failed["rc"] = json!(1);
+        let failed = [failed];
+        assert!(reusable_rows(&ws, &dag, &failed, true, Path::new("events.jsonl")).is_empty());
     }
 }

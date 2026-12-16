@@ -169,6 +169,13 @@ pub fn fingerprint(root: &Path, src_root: &Path, libs: &[String]) -> Result<Stri
         }
     })?;
     srcs.sort();
+    // A lakefile.lean at the project root is a build input. It usually lies in src_root and the
+    // source walk below covers it; with srcDir it lies outside and must be hashed explicitly,
+    // or two nodes whose Lean options differ could still share a fingerprint.
+    let lakefile_lean = root.join("lakefile.lean");
+    if lakefile_lean.is_file() && !srcs.contains(&lakefile_lean) {
+        field(&mut h, "lakefile.lean", &std::fs::read(&lakefile_lean)?);
+    }
     for p in &srcs {
         let rel = p
             .strip_prefix(src_root)
@@ -456,6 +463,30 @@ mod tests {
         std::fs::write(dir.join(".hidden/y.lean"), "").unwrap();
         assert_ne!(fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(), fp);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lakefile_lean_outside_the_source_root_is_part_of_the_fingerprint() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("lakefile.lean"),
+            "package p where\n  moreLeanArgs := #[\"--tstack=1\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/P.lean"), "theorem p : True := trivial\n").unwrap();
+        let src_root = root.join("src");
+        let libs = ["P".to_string()];
+        let before = fingerprint(root, &src_root, &libs).unwrap();
+        // a changed Lake option in the lakefile must change the fingerprint, even though the
+        // lakefile lies outside src_root (srcDir) and the DAG and source names are the same
+        std::fs::write(
+            root.join("lakefile.lean"),
+            "package p where\n  moreLeanArgs := #[\"--tstack=2\"]\n",
+        )
+        .unwrap();
+        assert_ne!(fingerprint(root, &src_root, &libs).unwrap(), before);
     }
 
     #[test]

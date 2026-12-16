@@ -1,5 +1,5 @@
 #!/bin/bash
-# Supernodes (doc/protocol.md, "One Shortcut: Shared Disk") on tests/fixture: four peers
+# Supernodes (doc/protocol.md, "Shared disk and supernodes") on tests/fixture: four peers
 # in two groups that each share one project directory. Per module the builder must send the
 # bundle once (to the other group's smallest index) and only notify the two companions; every
 # peer must still end with every module. A peer with a different partition is refused by the
