@@ -22,6 +22,8 @@ The command writes a .dlake file with this structure:
 
 If measuring module costs is too expensive, pass --no-cost to store only the DAG. All costs $w(v)$ then default to 1, and peers warn at startup that weighted scheduling has no cost information.
 
+The module set matches what Lake builds for the project: each target `lean_lib` contributes its `globs` (default: one single-module glob per root) and its `roots` (default: the library name), following Lake's glob syntax (`X` selects X, `X.+` its proper submodules, and `X.*` X and its submodules), then the project modules those import transitively. Libraries not named by `defaultTargets` are skipped; when `defaultTargets` is not set every library is used. Files under a library directory that no glob selects and no selected module imports are not in the DAG. `srcDir` is taken into account.
+
 ## Configure peers
 
 Each peer runs DistriLake and connects to every other peer in a full mesh. On startup it reads a config.toml with these fields:

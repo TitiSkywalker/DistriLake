@@ -13,7 +13,7 @@
 //!
 //! Lower-level P2P commands:
 //!   distrilake dag   --root DIR [--out DAG.json] [--scan-imports]
-//!       DAG.json from the sources' import headers
+//!       DAG.json for the modules Lake builds (lakefile roots/globs + project import closure)
 //!   distrilake costs --root DIR --dag DAG.json --out COSTS.json [--jobs J] [--lean PATH]
 //!                    [--events E.jsonl]
 //!     w(v) of every module: one `lean` per module under `perf stat` (instructions:u + :k),
@@ -68,7 +68,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// DAG.json from the sources' import headers
+    /// DAG.json for the modules Lake builds (lakefile roots/globs + import closure)
     Dag(DagArgs),
     /// w(v) of every module, one `lean` per module under `perf stat`
     Costs(CostsArgs),
@@ -268,19 +268,15 @@ fn load_costs(path: &Path, dag: &dag::Dag) -> Result<BTreeMap<String, u64>> {
     Ok(out)
 }
 
-/// `distrilake dag`: write DAG.json from the sources' import headers.
+/// `distrilake dag`: write DAG.json for the modules Lake builds.
 fn dag_cmd(a: DagArgs) -> Result<()> {
     let lean = a.project.lean();
     let ws = workspace::Workspace::open(&a.project.root, &lean)?;
-    let d = dag::Dag::from_sources(
-        Path::new(&ws.src_root),
-        &ws.libs,
-        if a.scan_imports {
-            None
-        } else {
-            Some(lean.as_path())
-        },
-    )?;
+    let d = ws.dag(if a.scan_imports {
+        None
+    } else {
+        Some(lean.as_path())
+    })?;
     let json = serde_json::to_string_pretty(&d.to_json())?;
     match &a.out {
         Some(p) => {
@@ -393,10 +389,7 @@ fn inputs(cfg: &config::Config) -> Result<Inputs> {
     let dl = dlake::Dlake::load(&cfg.dlake, &ws.src_root)?;
     let now = dlake::fingerprint(&ws.root, &ws.src_root, &ws.libs)?;
     if now != dl.fingerprint {
-        let dag_mismatch = dl
-            .dag()
-            .ok()
-            .map(|d| dlake::dag_mismatch(&d, &ws.src_root, &ws.libs));
+        let dag_mismatch = dl.dag().ok().map(|d| dlake::dag_mismatch(&d, &ws));
         let detail = match dag_mismatch {
             Some(Ok(m)) if !m.is_empty() => format!("; DAG differs: {}", m.join(", ")),
             _ => String::new(),

@@ -246,7 +246,7 @@ pub fn journal(out: &Path) -> PathBuf {
 /// measured w(v) (a full serial build under perf) or w(v) = 1.
 pub fn profile(cfg: Profile) -> Result<()> {
     let ws = Workspace::open(&cfg.root, &cfg.lean)?;
-    let dag = Dag::from_sources(Path::new(&ws.src_root), &ws.libs, Some(&ws.lean))?;
+    let dag = ws.dag(Some(&ws.lean))?;
     let fp = fingerprint(Path::new(&ws.root), Path::new(&ws.src_root), &ws.libs)?;
     let costs = if cfg.costs {
         costs::run(
@@ -289,10 +289,10 @@ pub fn profile(cfg: Profile) -> Result<()> {
     Ok(())
 }
 
-/// Modules of the DAG that `root` does not have, and modules `root` has that are not in the
-/// DAG — the check behind "Broken DAG".
-pub fn dag_mismatch(dag: &Dag, root: &Path, libs: &[String]) -> Result<Vec<String>> {
-    let now = Dag::from_sources(root, libs, None)?;
+/// Modules of the DAG that the project does not have, and modules the project has that are not
+/// in the DAG — the check behind "Broken DAG".
+pub fn dag_mismatch(dag: &Dag, ws: &Workspace) -> Result<Vec<String>> {
+    let now = ws.dag(None)?;
     let then: BTreeSet<String> = dag.modules.iter().cloned().collect();
     let nowm: BTreeSet<String> = now.modules.iter().cloned().collect();
     let mut out = Vec::new();
@@ -328,7 +328,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dl-dlake-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = project(&dir);
-        let dag = Dag::from_sources(&ws.root, &ws.libs, None).unwrap();
+        let dag = ws.dag(None).unwrap();
         let fp = fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap();
         let mut costs = BTreeMap::new();
         for m in &dag.modules {
@@ -365,7 +365,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dl-dlake-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = project(&dir);
-        let dag = Dag::from_sources(&ws.root, &ws.libs, None).unwrap();
+        let dag = ws.dag(None).unwrap();
         let dl = Dlake {
             fingerprint: fingerprint(&ws.root, &ws.src_root, &ws.libs).unwrap(),
             has_costs: true,

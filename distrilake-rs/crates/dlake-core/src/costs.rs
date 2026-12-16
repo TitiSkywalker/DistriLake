@@ -550,7 +550,7 @@ mod resume_tests {
         std::fs::create_dir_all(d.path().join("P")).unwrap();
         std::fs::write(d.path().join("P/A.lean"), "theorem a : True := trivial\n").unwrap();
         let ws = Workspace::open(d.path(), Path::new("lean")).unwrap();
-        let dag = Dag::from_sources(&ws.src_root, &ws.libs, None).unwrap();
+        let dag = ws.dag(None).unwrap();
         (d, ws, dag)
     }
 

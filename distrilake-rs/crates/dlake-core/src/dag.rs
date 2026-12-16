@@ -1,17 +1,20 @@
 //! The module DAG G = (V, E), an input of the system (`--dag DAG.json`).
 //!
-//! An edge (u, v) means v imports u. Only modules of the project's own libraries are
-//! vertices; imports from dependency packages such as Mathlib are prebuilt on every node.
+//! An edge (u, v) means v imports u. The vertices are the modules Lake would build: the target
+//! libraries' roots/globs (see `Workspace::dag` and `Dag::from_sources`) and their project-local
+//! import closure. Imports from dependency packages such as Mathlib are prebuilt on every node.
 //!
 //! DAG.json maps every module to its imports: `{"A.B": ["A.C"], "A.C": []}`; the form
 //! `{"A.B": {"deps": ["A.C"]}}` (other keys ignored) is accepted too. `distrilake dag`
 //! writes this file from the sources' `import` headers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use walkdir::WalkDir;
+
+use crate::workspace::{glob_matches, LeanLib};
 
 pub struct Dag {
     pub modules: Vec<String>,
@@ -136,41 +139,77 @@ impl Dag {
         fingerprint(self.to_json().to_string().as_bytes())
     }
 
-    /// Modules = `<lib>.lean` and every `.lean` under `<lib>/` (dots are path separators), per
-    /// library. With `lean`, the edges come from Lean's own parser (`lean_imports`); without it,
-    /// or for a file the parser rejects, from the header scanner below.
-    pub fn from_sources(root: &Path, libs: &[String], lean: Option<&Path>) -> Result<Dag> {
-        let mut files = BTreeMap::new();
-        for lib in libs {
-            // a library is a module path: Certificates.Data.X lives in Certificates/Data/X/
-            let path = lib.replace('.', "/");
-            let top = root.join(format!("{path}.lean"));
-            if top.exists() {
-                files.insert(lib.clone(), top);
+    /// The modules Lake would build: each target library's globs as Lake resolves them (the
+    /// library's roots when no globs are written, the library name when no roots are either),
+    /// closed under project-local imports. `src_root` is the source root (`srcDir`), and
+    /// `default_targets` names the libraries to build (`None` builds every library). With
+    /// `lean`, the edges come from Lean's own parser (`lean_imports`); without it, or for a file
+    /// the parser rejects, from the header scanner below. Quoting Lake: unimported files of a
+    /// library directory are not selected by a single-module glob.
+    pub fn from_sources(
+        src_root: &Path,
+        libs: &[LeanLib],
+        default_targets: Option<&[String]>,
+        lean: Option<&Path>,
+    ) -> Result<Dag> {
+        // Every project module is a .lean file under the source root; the file path relative to
+        // the root is its module name. Build output and VCS metadata are not sources.
+        let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        walk(src_root, &mut |p| {
+            if p.extension().is_some_and(|e| e == "lean") {
+                let rel = p
+                    .strip_prefix(src_root)
+                    .expect("walk only yields paths under the source root");
+                let name = rel
+                    .with_extension("")
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                files.insert(name, p.to_path_buf());
             }
-            let dir = root.join(&path);
-            if dir.is_dir() {
-                walk(&dir, &mut |p| {
-                    if p.extension().is_some_and(|e| e == "lean") {
-                        let rel = p.strip_prefix(root).unwrap().with_extension("");
-                        let name = rel
-                            .components()
-                            .map(|c| c.as_os_str().to_string_lossy())
-                            .collect::<Vec<_>>()
-                            .join(".");
-                        files.insert(name, p.to_path_buf());
+        })?;
+        if files.is_empty() {
+            bail!("no Lean sources under {}", src_root.display());
+        }
+
+        // Which libraries a bare build compiles: defaultTargets, or every library.
+        let selected: Vec<&LeanLib> = match default_targets {
+            None => libs.iter().collect(),
+            Some(targets) => {
+                let selected: Vec<&LeanLib> = libs
+                    .iter()
+                    .filter(|lib| targets.iter().any(|t| t == &lib.name))
+                    .collect();
+                ensure!(
+                    !selected.is_empty(),
+                    "defaultTargets {targets:?} names no lean_lib in this lakefile"
+                );
+                selected
+            }
+        };
+
+        // The modules of the selected libraries: the union of their globs.
+        let mut initial: BTreeSet<String> = BTreeSet::new();
+        for lib in &selected {
+            for glob in lib.effective_globs() {
+                for module in files.keys() {
+                    if glob_matches(&glob, module) {
+                        initial.insert(module.clone());
                     }
-                })?;
+                }
             }
         }
-        if files.is_empty() {
+        if initial.is_empty() {
             bail!(
-                "no modules found for libraries {libs:?} under {}",
-                root.display()
+                "no modules match the roots/globs of libraries {:?} under {}",
+                selected.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+                src_root.display()
             );
         }
+
         let rel_of = |p: &Path| -> String {
-            p.strip_prefix(root)
+            p.strip_prefix(src_root)
                 .unwrap_or(p)
                 .to_string_lossy()
                 .into_owned()
@@ -178,30 +217,50 @@ impl Dag {
         let mut parsed: Option<BTreeMap<String, Vec<String>>> = None;
         if let Some(lean) = lean {
             let rels: Vec<String> = files.values().map(|p| rel_of(p)).collect();
-            match crate::lean_imports::imports(lean, root, &rels) {
+            match crate::lean_imports::imports(lean, src_root, &rels) {
                 Ok(map) => parsed = Some(map),
                 Err(e) => eprintln!(
                     "dag: the Lean import parser failed ({e:#}); scanning headers instead"
                 ),
             }
         }
-        let mut deps = BTreeMap::new();
+        // Direct project-local imports of every project module.
+        let mut imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (m, p) in &files {
-            let ds: BTreeSet<String> = match parsed.as_ref().and_then(|map| map.get(&rel_of(p))) {
-                Some(list) => list
-                    .iter()
-                    .filter(|d| files.contains_key(*d))
-                    .cloned()
-                    .collect(),
+            let list: Vec<String> = match parsed.as_ref().and_then(|map| map.get(&rel_of(p))) {
+                Some(list) => list.clone(),
                 None => {
                     let src = std::fs::read_to_string(p)
                         .with_context(|| format!("reading {}", p.display()))?;
                     header_imports(&src)
-                        .into_iter()
-                        .filter(|d| files.contains_key(d))
-                        .collect()
                 }
             };
+            imports.insert(
+                m.clone(),
+                list.into_iter().filter(|d| files.contains_key(d)).collect(),
+            );
+        }
+
+        // Follow imports from the selected modules; project modules reachable this way are part
+        // of the build even when no glob names them (e.g. an import from another library).
+        let mut keep = initial;
+        let mut stack: Vec<String> = keep.iter().cloned().collect();
+        while let Some(m) = stack.pop() {
+            for d in imports.get(&m).into_iter().flatten() {
+                if keep.insert(d.clone()) {
+                    stack.push(d.clone());
+                }
+            }
+        }
+        let mut deps = BTreeMap::new();
+        for m in &keep {
+            let ds: BTreeSet<String> = imports
+                .get(m)
+                .into_iter()
+                .flatten()
+                .filter(|d| keep.contains(*d))
+                .cloned()
+                .collect();
             deps.insert(m.clone(), ds.into_iter().collect());
         }
         Dag::new(deps)
@@ -260,11 +319,19 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-/// Every regular file under `dir`, recursively. Symlinks, directories and other special files
-/// are not yielded; callers do not rely on the order. Errors carry the path walkdir tried.
+/// Every regular file under `dir`, recursively, skipping `.lake` and `.git` (build output and
+/// VCS metadata are not project sources). Symlinks, directories and other special files are not
+/// yielded; callers do not rely on the order. Errors carry the path walkdir tried.
 fn walk(dir: &Path, f: &mut impl FnMut(&Path)) -> Result<()> {
-    for entry in WalkDir::new(dir).sort_by_file_name() {
-        let entry = entry?;
+    let entries = WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let skip = matches!(e.file_name().to_str(), Some(".lake") | Some(".git"));
+            !(e.depth() > 0 && e.file_type().is_dir() && skip)
+        });
+    for entry in entries {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
         if entry.file_type().is_file() {
             f(entry.path());
         }
@@ -334,6 +401,7 @@ mod tests {
 #[cfg(test)]
 mod walk_tests {
     use crate::dag::{fingerprint, Dag};
+    use crate::workspace::LeanLib;
 
     #[test]
     fn fingerprint_is_blake3_hex() {
@@ -346,7 +414,7 @@ mod walk_tests {
     }
 
     #[test]
-    fn every_regular_lean_file_is_a_module_at_any_depth() {
+    fn every_source_depth_is_walked_and_work_dirs_are_skipped() {
         let d = std::env::temp_dir().join(format!("dl-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("P/Sub/Deep")).unwrap();
@@ -356,27 +424,23 @@ mod walk_tests {
         std::fs::write(d.join("P/A.lean"), "").unwrap();
         std::fs::write(d.join("P/Sub/B.lean"), "").unwrap();
         std::fs::write(d.join("P/Sub/Deep/C.lean"), "").unwrap();
-        // the DAG walker does not skip work directories: they are just nested modules here
+        // build output and VCS metadata are not project sources
         std::fs::write(d.join("P/.lake/Gen.lean"), "").unwrap();
         std::fs::write(d.join("P/.git/Hook.lean"), "").unwrap();
         std::fs::write(d.join("P/notes.txt"), "").unwrap();
         // only regular files are modules
         #[cfg(unix)]
         std::os::unix::fs::symlink(d.join("P/A.lean"), d.join("P/Link.lean")).unwrap();
-        let dag = Dag::from_sources(&d, &["P".to_string()], None).unwrap();
-        assert_eq!(
-            dag.modules,
-            vec![
-                "P",
-                "P..git.Hook",
-                "P..lake.Gen",
-                "P.A",
-                "P.Sub.B",
-                "P.Sub.Deep.C",
-            ]
-        );
+        let libs = [LeanLib {
+            name: "P".into(),
+            roots: vec![],
+            globs: vec!["P.*".into()],
+            options: vec![],
+        }];
+        let dag = Dag::from_sources(&d, &libs, None, None).unwrap();
+        assert_eq!(dag.modules, vec!["P", "P.A", "P.Sub.B", "P.Sub.Deep.C"]);
         // the same tree fingerprints the same way twice
-        let again = Dag::from_sources(&d, &["P".to_string()], None).unwrap();
+        let again = Dag::from_sources(&d, &libs, None, None).unwrap();
         assert_eq!(dag.fingerprint(), again.fingerprint());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -385,6 +449,7 @@ mod walk_tests {
 #[cfg(test)]
 mod lib_path_tests {
     use crate::dag::Dag;
+    use crate::workspace::LeanLib;
 
     #[test]
     fn dotted_library_names_map_to_directories() {
@@ -395,9 +460,19 @@ mod lib_path_tests {
             "import Certificates.Data.X.A",
         )
         .unwrap();
-        std::fs::write(d.join("Certificates/Data/X/A.lean"), "").unwrap();
+        std::fs::write(
+            d.join("Certificates/Data/X/A.lean"),
+            "import Certificates.Data.X.Nested.B\n",
+        )
+        .unwrap();
         std::fs::write(d.join("Certificates/Data/X/Nested/B.lean"), "").unwrap();
-        let dag = Dag::from_sources(&d, &["Certificates.Data.X".to_string()], None).unwrap();
+        let libs = [LeanLib {
+            name: "Certificates.Data.X".into(),
+            roots: vec![],
+            globs: vec![],
+            options: vec![],
+        }];
+        let dag = Dag::from_sources(&d, &libs, None, None).unwrap();
         assert_eq!(
             dag.modules,
             vec![
@@ -411,5 +486,92 @@ mod lib_path_tests {
             vec!["Certificates.Data.X.A"]
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::workspace::LeanLib;
+
+    fn lib(name: &str, roots: &[&str], globs: &[&str]) -> LeanLib {
+        LeanLib {
+            name: name.to_string(),
+            roots: roots.iter().map(|s| s.to_string()).collect(),
+            globs: globs.iter().map(|s| s.to_string()).collect(),
+            options: vec![],
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for (path, src) in files {
+            let p = d.path().join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn roots_are_selected_and_their_imports_followed() {
+        let d = project(&[
+            ("PublicTheory.lean", "import Helper\n"),
+            ("ChallengeSpec.lean", ""),
+            ("Helper.lean", "import Helper.Deep\n"),
+            ("Helper/Deep.lean", ""),
+            ("Unused.lean", ""),
+        ]);
+        let libs = [lib("WilsonPublic", &["PublicTheory", "ChallengeSpec"], &[])];
+        let dag = Dag::from_sources(d.path(), &libs, None, None).unwrap();
+        assert_eq!(
+            dag.modules,
+            names(&["ChallengeSpec", "Helper", "Helper.Deep", "PublicTheory"])
+        );
+    }
+
+    #[test]
+    fn an_unimported_file_of_a_library_is_not_in_the_dag() {
+        let d = project(&[
+            ("P.lean", "import P.Used\n"),
+            ("P/Used.lean", ""),
+            ("P/Unused.lean", ""),
+        ]);
+        let libs = [lib("P", &[], &[])];
+        let dag = Dag::from_sources(d.path(), &libs, None, None).unwrap();
+        assert_eq!(dag.modules, names(&["P", "P.Used"]));
+    }
+
+    #[test]
+    fn globs_follow_lake() {
+        let d = project(&[
+            ("X.lean", ""),
+            ("X/A.lean", ""),
+            ("X/Sub/B.lean", ""),
+            ("Y.lean", ""),
+        ]);
+        let all = [lib("L", &[], &["X.*"])];
+        let dag = Dag::from_sources(d.path(), &all, None, None).unwrap();
+        assert_eq!(dag.modules, names(&["X", "X.A", "X.Sub.B"]));
+        let proper = [lib("L", &[], &["X.+"])];
+        let dag = Dag::from_sources(d.path(), &proper, None, None).unwrap();
+        assert_eq!(dag.modules, names(&["X.A", "X.Sub.B"]));
+    }
+
+    #[test]
+    fn default_targets_select_the_libraries() {
+        let d = project(&[("A.lean", "import C\n"), ("B.lean", ""), ("C.lean", "")]);
+        let libs = [lib("A", &[], &[]), lib("B", &[], &[]), lib("C", &[], &[])];
+        let targets = ["A".to_string()];
+        let dag = Dag::from_sources(d.path(), &libs, Some(&targets), None).unwrap();
+        assert_eq!(dag.modules, names(&["A", "C"]));
+        let dag = Dag::from_sources(d.path(), &libs, None, None).unwrap();
+        assert_eq!(dag.modules, names(&["A", "B", "C"]));
+        let missing = ["Z".to_string()];
+        assert!(Dag::from_sources(d.path(), &libs, Some(&missing), None).is_err());
     }
 }

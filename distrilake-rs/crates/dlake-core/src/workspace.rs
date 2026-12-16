@@ -11,26 +11,45 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-/// One `[[lean_lib]]` of lakefile.toml, as Lake interprets it.
-struct Lib {
-    name: String,
-    /// Lake `globs`; empty means the library covers its own root (name and its submodules)
-    globs: Vec<String>,
-    /// Lake `roots`: explicit module names
-    roots: Vec<String>,
-    /// `-D` options for this library
-    options: Vec<String>,
+/// One `lean_lib` declaration of the lakefile: the modules it contributes to a build.
+#[derive(Clone, Debug)]
+pub struct LeanLib {
+    pub name: String,
+    /// Lake `globs`; empty means one single-module glob per root (`effective_globs`).
+    pub globs: Vec<String>,
+    /// Lake `roots`; empty means `[name]` (`effective_roots`).
+    pub roots: Vec<String>,
+    /// `-D` options for this library.
+    pub options: Vec<String>,
 }
 
-/// Does a Lake glob match this module? `Foo.+` is every module under `Foo`, `Foo.*` the direct
-/// children, anything else is the module itself.
-fn glob_matches(glob: &str, module: &str) -> bool {
+impl LeanLib {
+    /// The library's roots as Lake evaluates them: `roots`, or the library's own name.
+    pub fn effective_roots(&self) -> Vec<String> {
+        if self.roots.is_empty() {
+            vec![self.name.clone()]
+        } else {
+            self.roots.clone()
+        }
+    }
+
+    /// The library's globs as Lake evaluates them: `globs`, or one single-module glob per root.
+    pub fn effective_globs(&self) -> Vec<String> {
+        if self.globs.is_empty() {
+            self.effective_roots()
+        } else {
+            self.globs.clone()
+        }
+    }
+}
+
+/// Does a Lake glob match this module? `X.+` selects the proper submodules of X, `X.*` selects X
+/// and all of its submodules, and anything else selects that module itself.
+pub(crate) fn glob_matches(glob: &str, module: &str) -> bool {
     if let Some(pre) = glob.strip_suffix(".+") {
-        module == pre || module.starts_with(&format!("{pre}."))
+        module.starts_with(&format!("{pre}."))
     } else if let Some(pre) = glob.strip_suffix(".*") {
-        module
-            .strip_prefix(&format!("{pre}."))
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'))
+        module == pre || module.starts_with(&format!("{pre}."))
     } else {
         glob == module
     }
@@ -43,10 +62,13 @@ pub struct Workspace {
     /// where the project's sources live: <root>, or <root>/<srcDir> when lakefile.toml sets one
     pub src_root: PathBuf,
     lean_path: String,
-    /// the lakefile's libraries, with their globs and `-D` options
-    specs: Vec<Lib>,
+    /// the lakefile's libraries, with roots, globs and `-D` options
+    pub libraries: Vec<LeanLib>,
     /// lakefile.toml `moreLeanArgs`, passed to every compile
     more_args: Vec<String>,
+    /// lakefile.toml `defaultTargets`; None builds every library
+    pub default_targets: Option<Vec<String>>,
+    /// library names, hashed into the project fingerprint
     pub libs: Vec<String>,
 }
 
@@ -75,24 +97,42 @@ impl Workspace {
             }
         }
         paths.push(build.join("lib/lean").to_string_lossy().into_owned());
-        let (specs, src_root, more_args) = lakefile_specs(&root)?;
+        let Lakefile {
+            libraries,
+            src_root,
+            more_args,
+            default_targets,
+        } = lakefile_specs(&root)?;
+        let libs = libraries.iter().map(|l| l.name.clone()).collect();
         Ok(Workspace {
             src_root,
             lean: lean.to_path_buf(),
             lean_path: paths.join(":"),
             build,
-            libs: specs.iter().map(|l| l.name.clone()).collect(),
-            specs,
+            libs,
+            libraries,
+            default_targets,
             more_args,
             root,
         })
     }
 
+    /// The project DAG Lake builds: the target libraries' roots/globs and the project-local
+    /// import closure of their modules. Sources are resolved against `src_root` (`srcDir`).
+    pub fn dag(&self, lean: Option<&Path>) -> Result<crate::dag::Dag> {
+        crate::dag::Dag::from_sources(
+            &self.src_root,
+            &self.libraries,
+            self.default_targets.as_deref(),
+            lean,
+        )
+    }
+
     /// The library that owns `module`: an explicit root, else the most specific glob. Without
-    /// globs, a library owns its own root and the modules under it (Lake's default).
-    fn lib_of(&self, module: &str) -> Option<&Lib> {
-        let mut best: Option<(&Lib, usize)> = None;
-        for lib in &self.specs {
+    /// globs, a library owns its roots and the modules under them (Lake's default).
+    fn lib_of(&self, module: &str) -> Option<&LeanLib> {
+        let mut best: Option<(&LeanLib, usize)> = None;
+        for lib in &self.libraries {
             if lib.roots.iter().any(|r| r == module) {
                 best = Some((lib, usize::MAX)); // an explicit root beats any glob
                 continue;
@@ -106,11 +146,21 @@ impl Workspace {
         if let Some((lib, _)) = best {
             return Some(lib);
         }
-        self.specs
+        self.libraries
             .iter()
             .filter(|l| l.globs.is_empty())
-            .filter(|l| module == l.name || module.starts_with(&format!("{}.", l.name)))
-            .max_by_key(|l| l.name.len())
+            .filter(|l| {
+                l.effective_roots()
+                    .iter()
+                    .any(|r| module == r || module.starts_with(&format!("{r}.")))
+            })
+            .max_by_key(|l| {
+                l.effective_roots()
+                    .iter()
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0)
+            })
     }
 
     fn rel(module: &str) -> String {
@@ -120,7 +170,7 @@ impl Workspace {
     /// Everything besides a module's own source that changes what compiling it measures.
     pub fn settings(&self) -> String {
         let mut s = String::new();
-        for lib in &self.specs {
+        for lib in &self.libraries {
             s.push_str(&lib.name);
             s.push('=');
             s.push_str(&lib.options.join(","));
@@ -284,9 +334,18 @@ fn flatten_option(prefix: &str, v: &toml::Value, out: &mut Vec<(String, String)>
     Ok(())
 }
 
+/// The parts of a lakefile that DistriLake needs: libraries, source root, more args and default
+/// targets.
+struct Lakefile {
+    libraries: Vec<LeanLib>,
+    src_root: PathBuf,
+    more_args: Vec<String>,
+    default_targets: Option<Vec<String>>,
+}
+
 /// The lakefile's libraries, `-D` options and `moreLeanArgs`: lakefile.toml if present, else the
 /// Lean lakefile.lean (its common forms: `lean_lib X where globs := #[.submodules `X]`).
-fn lakefile_specs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+fn lakefile_specs(root: &Path) -> Result<Lakefile> {
     if root.join("lakefile.toml").is_file() {
         return lakefile_libs(root);
     }
@@ -301,7 +360,7 @@ fn lakefile_specs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
 
 /// A Lean `lakefile.lean`: the package's `leanOptions`, its `lean_lib` blocks with `globs` and
 /// `roots`, `srcDir` and `moreLeanArgs`. A reader for the standard shapes, not an evaluator.
-fn lakefile_lean(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+fn lakefile_lean(root: &Path) -> Result<Lakefile> {
     let text = std::fs::read_to_string(root.join("lakefile.lean"))?;
     let head = text.split("lean_lib").next().unwrap_or("");
     let mut global: Vec<(String, String)> = Vec::new();
@@ -345,13 +404,18 @@ fn lakefile_lean(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
         if let Some(g) = body.find("globs").and_then(|j| array_body(&body[j..])) {
             for ent in split_entries(&g) {
                 let ent = ent.trim();
-                if let Some(n) = ent
-                    .strip_prefix(".submodules")
-                    .or_else(|| ent.strip_prefix(".andSubmodules"))
-                {
+                if let Some(n) = ent.strip_prefix(".submodules") {
                     globs.push(format!("{}.+", lean_name(n)));
+                } else if let Some(n) = ent.strip_prefix(".andSubmodules") {
+                    globs.push(format!("{}.*", lean_name(n)));
                 } else if let Some(n) = ent.strip_prefix(".one") {
                     globs.push(lean_name(n));
+                } else {
+                    // A backticked glob, e.g. `Foo.+` (Lake's name-literal form).
+                    let n = lean_name(ent);
+                    if !n.is_empty() {
+                        globs.push(n);
+                    }
                 }
             }
         }
@@ -365,7 +429,7 @@ fn lakefile_lean(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
             }
         }
         if !name.is_empty() {
-            specs.push(Lib {
+            specs.push(LeanLib {
                 name,
                 globs,
                 roots,
@@ -396,7 +460,12 @@ fn lakefile_lean(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok((specs, src_root, more_args))
+    Ok(Lakefile {
+        libraries: specs,
+        src_root,
+        more_args,
+        default_targets: None,
+    })
 }
 
 /// The text between the first `#[` at or after `at` and its matching `]`.
@@ -455,7 +524,7 @@ fn lean_name(s: &str) -> String {
 }
 
 /// Library names, their `-D` options, and the source root (`srcDir`, else the project root).
-fn lakefile_libs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
+fn lakefile_libs(root: &Path) -> Result<Lakefile> {
     let path = root.join("lakefile.toml");
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("{} (only lakefile.toml is supported)", path.display()))?;
@@ -473,6 +542,13 @@ fn lakefile_libs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+    // Lake accepts a single string where it expects an array of globs.
+    fn globs(v: Option<&toml::Value>) -> Vec<String> {
+        match v {
+            Some(toml::Value::String(s)) => vec![s.clone()],
+            other => strings(other),
+        }
     }
     let mut specs = Vec::new();
     for lib in v
@@ -496,9 +572,9 @@ fn lakefile_libs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
         for (k, val) in &o {
             flatten_option(k, val, &mut flat)?;
         }
-        specs.push(Lib {
+        specs.push(LeanLib {
             name,
-            globs: strings(lib.get("globs")),
+            globs: globs(lib.get("globs")),
             roots: strings(lib.get("roots")),
             options: flat.into_iter().map(|(k, v)| format!("{k}={v}")).collect(),
         });
@@ -507,7 +583,14 @@ fn lakefile_libs(root: &Path) -> Result<(Vec<Lib>, PathBuf, Vec<String>)> {
         Some(d) => root.join(d),
         None => root.to_path_buf(),
     };
-    Ok((specs, src_root, strings(v.get("moreLeanArgs"))))
+    Ok(Lakefile {
+        libraries: specs,
+        src_root,
+        more_args: strings(v.get("moreLeanArgs")),
+        default_targets: v
+            .get("defaultTargets")
+            .map(|targets| strings(Some(targets))),
+    })
 }
 
 #[cfg(test)]
@@ -548,30 +631,60 @@ mod option_tests {
 
 #[cfg(test)]
 mod glob_tests {
-    use super::glob_matches;
+    use super::{glob_matches, LeanLib};
 
     #[test]
     fn lake_globs() {
-        // Foo.+ is every module under Foo, Foo.* only its direct children
+        // Lake: Foo.+ selects the proper submodules of Foo, Foo.* selects Foo and its submodules
         assert!(glob_matches(
             "GroundTheory.LocalFields.+",
             "GroundTheory.LocalFields.Interface"
         ));
-        assert!(glob_matches("A.+", "A"));
+        assert!(!glob_matches("A.+", "A"));
+        assert!(glob_matches("A.+", "A.B"));
+        assert!(glob_matches("A.+", "A.B.C"));
         assert!(!glob_matches(
             "GroundTheory.LocalFields.+",
             "GroundTheory.GlobalFields.X"
         ));
+        assert!(glob_matches("A.*", "A"));
         assert!(glob_matches("A.*", "A.B"));
-        assert!(!glob_matches("A.*", "A.B.C"));
+        assert!(glob_matches("A.*", "A.B.C"));
         assert!(glob_matches("A.B", "A.B"));
         assert!(!glob_matches("A.B", "A.B.C"));
+    }
+
+    #[test]
+    fn effective_roots_and_globs() {
+        let bare = LeanLib {
+            name: "Lib".into(),
+            roots: vec![],
+            globs: vec![],
+            options: vec![],
+        };
+        assert_eq!(bare.effective_roots(), ["Lib"]);
+        assert_eq!(bare.effective_globs(), ["Lib"]);
+        let rooted = LeanLib {
+            name: "Lib".into(),
+            roots: vec!["PublicTheory".into(), "ChallengeSpec".into()],
+            globs: vec![],
+            options: vec![],
+        };
+        assert_eq!(rooted.effective_globs(), ["PublicTheory", "ChallengeSpec"]);
+        let globbed = LeanLib {
+            name: "Lib".into(),
+            roots: vec![],
+            globs: vec!["Lib.+".into()],
+            options: vec![],
+        };
+        assert_eq!(globbed.effective_roots(), ["Lib"]);
+        assert_eq!(globbed.effective_globs(), ["Lib.+"]);
     }
 }
 
 #[cfg(test)]
 mod leanfile_tests {
-    use super::lakefile_lean;
+    use super::{lakefile_lean, Lakefile};
 
     #[test]
     fn reads_a_lean_lakefile() {
@@ -586,9 +699,16 @@ mod leanfile_tests {
              lean_lib FinalCheck where\n  roots := #[`FinalCheck]\n",
         )
         .unwrap();
-        let (specs, src_root, more) = lakefile_lean(d.path()).unwrap();
+        let lf = lakefile_lean(d.path()).unwrap();
+        let Lakefile {
+            libraries: specs,
+            src_root,
+            more_args: more,
+            default_targets,
+        } = lf;
         assert_eq!(src_root, d.path().to_path_buf());
         assert_eq!(more, vec!["--tstack=400000"]);
+        assert!(default_targets.is_none());
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].name, "P2M");
         assert_eq!(specs[0].globs, vec!["P2M.+"]);
@@ -605,6 +725,18 @@ mod leanfile_tests {
             specs[0].options
         );
         assert_eq!(specs[1].roots, vec!["FinalCheck"]);
+    }
+
+    #[test]
+    fn lean_glob_forms_map_to_lake_strings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("lakefile.lean"),
+            "lean_lib A where\n  globs := #[.submodules `X, .andSubmodules `Y, .one `Z, `W.+]\n",
+        )
+        .unwrap();
+        let lf = lakefile_lean(d.path()).unwrap();
+        assert_eq!(lf.libraries[0].globs, ["X.+", "Y.*", "Z", "W.+"]);
     }
 }
 
@@ -663,5 +795,31 @@ mod compile_tests {
                 "lib/lean/P.olean",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod dag_tests {
+    use super::Workspace;
+    use std::path::Path;
+
+    #[test]
+    fn src_dir_and_default_targets_shape_the_dag() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("lakefile.toml"),
+            "name = \"p\"\nsrcDir = \"src\"\ndefaultTargets = [\"P\"]\n\
+             [[lean_lib]]\nname = \"P\"\n\
+             [[lean_lib]]\nname = \"Q\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.path().join("src/P")).unwrap();
+        std::fs::write(d.path().join("src/P.lean"), "import P.Dep\n").unwrap();
+        std::fs::write(d.path().join("src/P/Dep.lean"), "").unwrap();
+        std::fs::write(d.path().join("src/Q.lean"), "").unwrap();
+        let ws = Workspace::open(d.path(), Path::new("lean")).unwrap();
+        assert_eq!(ws.default_targets, Some(vec!["P".to_string()]));
+        let dag = ws.dag(None).unwrap();
+        assert_eq!(dag.modules, vec!["P".to_string(), "P.Dep".to_string()]);
     }
 }
