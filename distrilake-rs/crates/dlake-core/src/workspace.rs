@@ -141,6 +141,8 @@ impl Workspace {
 
     /// Is the module's olean here — built on this node, or written to a disk it shares?
     /// Used when a supernode companion is told that a bundle is available without a transfer.
+    /// The main olean is installed last in a bundle, after its sidecars, so its presence also
+    /// means the whole bundle is there.
     pub fn has_module(&self, module: &str) -> bool {
         self.build
             .join(format!("lib/lean/{}.olean", Self::rel(module)))
@@ -221,11 +223,23 @@ impl Workspace {
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
-        // Only the olean travels: an importer loads its dependencies' oleans (recursively)
-        // and needs neither the .ilean (editor metadata) nor the .c (codegen output). The
-        // .olean.private/.server companions are lake artifacts that `lean -c` does not
-        // produce here, so filtering them out keeps the bundle identical for dlake builds.
-        let files = [olean.clone()].into_iter().filter(|f| f.exists()).collect();
+        // A bundle is the module's `.olean*` files: the main olean plus the `.olean.server`
+        // and `.olean.private` sidecars Lean writes for module-system files. Importers need
+        // those sidecars, so they travel with the olean. The `.ilean` (editor metadata) and
+        // `.c` (codegen output) do not.
+        //
+        // The main olean is listed last. Supernode companions watch for it with `has_module`,
+        // so installing the sidecars first makes it the completion marker for the bundle.
+        let mut files = Vec::new();
+        if olean.exists() {
+            for ext in ["olean.server", "olean.private"] {
+                let p = self.build.join(format!("lib/lean/{rel}.{ext}"));
+                if p.exists() {
+                    files.push(p);
+                }
+            }
+            files.push(olean.clone());
+        }
         Ok(Compiled {
             rc,
             log,
@@ -591,5 +605,63 @@ mod leanfile_tests {
             specs[0].options
         );
         assert_eq!(specs[1].roots, vec!["FinalCheck"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod compile_tests {
+    use super::Workspace;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The bundle carries the main olean and its `.olean.server` / `.olean.private` sidecars,
+    /// with the main olean last so it remains the "bundle installed" marker. The `.ilean` and
+    /// `.c` stay local.
+    #[test]
+    fn bundles_the_olean_parts_with_the_main_olean_last() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("P")).unwrap();
+        std::fs::write(
+            d.path().join("lakefile.toml"),
+            "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("P.lean"), "module\n").unwrap();
+        let lean = d.path().join("fake-lean");
+        std::fs::write(
+            &lean,
+            "#!/bin/sh\n\
+             out=\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-o\" ]; then out=$2; shift 2; else shift; fi\n\
+             done\n\
+             [ -n \"$out\" ] || exit 2\n\
+             printf olean > \"$out\"\n\
+             printf server > \"$out.server\"\n\
+             printf private > \"$out.private\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ws = Workspace::open(d.path(), &lean).unwrap();
+        let c = ws.compile("P").unwrap();
+        assert_eq!(c.rc, 0);
+        let files: Vec<String> = c
+            .files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&ws.build)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "lib/lean/P.olean.server",
+                "lib/lean/P.olean.private",
+                "lib/lean/P.olean",
+            ]
+        );
     }
 }

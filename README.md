@@ -74,7 +74,7 @@ The NavierStokesAndEuler file uses the upstream toolchain. The Fermat's Last The
 
 ## How it works
 
-Peers connect to each other in a full mesh. When a module is ready, its peer broadcasts a request with its current workload. Every peer votes once per round, and the least-loaded requester wins, with ties going to the lower peer index. The winner compiles the module and broadcasts its .olean. Each peer has up to n compile slots and at most one active request. Peers that share a disk can be grouped into a supernode, so each bundle is sent once per group and read locally by its members. See the [protocol](doc/protocol.md) for details.
+Peers connect to each other in a full mesh. When a module is ready, its peer broadcasts a request with its current workload. Every peer votes once per round, and the least-loaded requester wins, with ties going to the lower peer index. The winner compiles the module and broadcasts its `.olean` files: the main `.olean` plus the `.olean.server` and `.olean.private` sidecars when Lean produces them. Each peer has up to n compile slots and at most one active request. Peers that share a disk can be grouped into a supernode, so each bundle is sent once per group and read locally by its members. See the [protocol](doc/protocol.md) for details.
 
 ## Kubernetes
 
