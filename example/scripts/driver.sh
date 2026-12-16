@@ -6,14 +6,14 @@
 # them, and a reused name would make the next pods rendezvous with the dead run's IPs.
 #
 # Environment (in addition to the placeholders render.sh needs):
-#   TEMPLATE     manifest template, e.g. k8s/run-v4.yaml
+#   TEMPLATE     manifest template, e.g. k8s/run.yaml
 #   RUN_PREFIX   job-name prefix, e.g. flt-16x4 (the attempt suffix is appended)
 #   ATTEMPTS     number of attempts (default 8)
 #   KUBECONFIG   standard kubectl selection, if not already in the environment
 #   NAMESPACE    Kubernetes namespace (default lean-executors)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TEMPLATE="${TEMPLATE:?set TEMPLATE, e.g. k8s/run-v4.yaml}"
+TEMPLATE="${TEMPLATE:?set TEMPLATE, e.g. k8s/run.yaml}"
 RUN_PREFIX="${RUN_PREFIX:?set RUN_PREFIX, e.g. myrun}"
 ATTEMPTS="${ATTEMPTS:-8}"
 NAMESPACE="${NAMESPACE:-lean-executors}"

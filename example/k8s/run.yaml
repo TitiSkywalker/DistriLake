@@ -1,4 +1,4 @@
-# One DistriLake P2P (protocol v4) build on Kubernetes.
+# One DistriLake P2P build on Kubernetes.
 #
 # Render the placeholders first (scripts/render.sh) and apply the result. The Job is
 # indexed: pod i (0-based) is peer i+1. This namespace has no Services, ConfigMaps or
@@ -95,7 +95,6 @@ spec:
               done
               ADDRS=$(for i in $(seq 1 __PEERS__); do printf '"%s:8765"\n' "$(cat $D/addr-$i)"; done | paste -sd,)
               cat > /tmp/config.toml <<CFG
-              protocol = "v4"
               id = $I
               n = __SLOTS__
               worker_addr = [$ADDRS]

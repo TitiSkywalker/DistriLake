@@ -4,7 +4,7 @@
 #
 #   NAME=myrun IMAGE=registry.example.com/dlake:v1 PEERS=16 SLOTS=4 \
 #   PVC=shared-storage DATA_DIR=/stage/proj SECRET_KEY=shared-secret \
-#   scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
+#   scripts/render.sh k8s/run.yaml | kubectl apply -f -
 set -euo pipefail
 T="${1:?usage: render.sh TEMPLATE}"
 OUT=$(cat "$T")

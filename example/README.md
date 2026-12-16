@@ -1,6 +1,6 @@
 # Running DistriLake builds on Kubernetes
 
-This directory is the Kubernetes recipe the ACK runs use. A run is a single Indexed Job of peers (protocol v4, the P2P protocol of `doc/protocol.md`): there is no manager Job and no per-node staging script.
+This directory is the Kubernetes recipe the ACK runs use. A run is a single Indexed Job of peers (the P2P protocol of `doc/protocol.md`): there is no manager Job and no per-node staging script.
 
 The namespace these runs live in allows no Services, no ConfigMaps and no Secrets. That shapes everything here:
 
@@ -15,7 +15,7 @@ example/
   image/Dockerfile                  Lean toolchain + dlake image (blocks of it)
   k8s/verify.yaml                   smoke test for an image (lean/dlake/gcc/python3/zstd)
   k8s/migrate.yaml                  data image -> sources.tar + packages.tar + project.dlake on the PVC
-  k8s/run-v4.yaml                   one P2P build: N peers, n slots each, protocol v4
+  k8s/run.yaml                      one P2P build: N peers, n slots each
   scripts/build-toolchain-image.sh  BASE + Lean toolchain + dlake, chunked into layers
   scripts/build-data-image.sh       project + .lake/packages + .dlake  ->  data image
   scripts/split-tree.py             directory -> size-bounded layer chunks
@@ -94,8 +94,8 @@ target/release/dlake-sim /path/to/project.dlake --protocol 4 --pods 16 --slots 4
 export NAMESPACE=<ns> PVC=<pvc> IMAGE=<pushed-image> DATA_DIR=/stage/proj \
        NODEPOOL=<node-pool> SECRET_KEY=<protocol-secret> \
        PEERS=16 SLOTS=4 EPHEMERAL_REQ=60Gi EPHEMERAL_LIM=80Gi SCRATCH=80Gi
-NAME=run1 scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
-# or: TEMPLATE=k8s/run-v4.yaml RUN_PREFIX=run1 scripts/driver.sh
+NAME=run1 scripts/render.sh k8s/run.yaml | kubectl apply -f -
+# or: TEMPLATE=k8s/run.yaml RUN_PREFIX=run1 scripts/driver.sh
 ```
 
 **9. Monitor.** `JOB_PREFIX=run1- scripts/monitor.sh` prints the pod states (and, with `TRACE_ROOT` pointing at a local mount of the PVC, the built-module count) whenever they change, and exits when the Job ends. Traces and logs land under `<stage>/traces/<name>/` and `<stage>/logs/<name>/`.
@@ -170,10 +170,10 @@ export NAMESPACE=lean-executors PVC=<pvc> IMAGE=<toolchain-image> \
        PEERS=16 SLOTS=4 EPHEMERAL_REQ=60Gi EPHEMERAL_LIM=80Gi SCRATCH=80Gi
 
 # one shot
-NAME=run1 scripts/render.sh k8s/run-v4.yaml | kubectl apply -f -
+NAME=run1 scripts/render.sh k8s/run.yaml | kubectl apply -f -
 
 # or let the driver try several attempts, each under a fresh name
-TEMPLATE=k8s/run-v4.yaml RUN_PREFIX=run1 scripts/driver.sh
+TEMPLATE=k8s/run.yaml RUN_PREFIX=run1 scripts/driver.sh
 ```
 
 Each pod's scratch holds the unpacked sources and packages plus every module artifact the peer accumulates: for the largest project tested (60,475 modules) a peer reached **~60 GiB** of scratch, so the pod asks for `ephemeral-storage` and its `emptyDir` is sized to match. Two peers on one node die from the kubelet's ephemeral-storage eviction, which is why the Job sets a required `podAntiAffinity` across nodes. The `goatscaler.kubernetes.io/safe-to-evict: "false"` annotation keeps the cluster autoscaler from reclaiming a node under a running peer; it does not protect against the cloud provider reclaiming spot instances, nor against kubelet evicting a pod for real disk or memory pressure.
