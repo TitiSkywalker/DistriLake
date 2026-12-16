@@ -16,6 +16,7 @@ use walkdir::WalkDir;
 
 use crate::workspace::{glob_matches, LeanLib};
 
+#[derive(Clone)]
 pub struct Dag {
     pub modules: Vec<String>,
     /// imports of each module, restricted to project modules

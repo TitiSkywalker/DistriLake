@@ -117,8 +117,10 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
     // builders: peers, with their n
     let mut slots: BTreeMap<u64, u64> = BTreeMap::new();
     let mut modules = 0;
+    let mut cached = 0;
     for r in &runs {
         modules = modules.max(r["modules"].as_u64().unwrap_or(0));
+        cached = cached.max(r["cached"].as_u64().unwrap_or(0));
         if r["role"] == "peer" {
             slots.insert(r["by"].as_u64().unwrap(), r["n"].as_u64().unwrap_or(0));
         }
@@ -209,7 +211,7 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
         "ev": "run", "protocol": protocol,
         "nodes": slots.keys().map(|&i| node(i)).collect::<Vec<_>>(),
         "slots": slots.iter().map(|(&i, &n)| (node(i), json!(n))).collect::<serde_json::Map<_, _>>(),
-        "modules": modules, "t0_unix": origin, "t": 0.0,
+        "modules": modules, "cached": cached, "t0_unix": origin, "t": 0.0,
     });
     writeln!(w, "{run}")?;
     for l in &lines {
@@ -220,12 +222,13 @@ pub fn merge(inputs: &[String], out: &str) -> Result<()> {
     }
     let puts = built.len();
     eprintln!(
-        "trace: {} modules built ({} in the DAG), {} transfers -> {out}",
+        "trace: {} modules built ({} cached, {} in the DAG), {} transfers -> {out}",
         puts,
+        cached,
         modules,
         lines.len() - 2 * puts
     );
-    if (puts as u64) < modules {
+    if (puts as u64) + cached < modules {
         eprintln!("trace: warning: the run did not build every module (failed or cut short)");
     }
     Ok(())

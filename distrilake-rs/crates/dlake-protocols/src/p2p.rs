@@ -66,6 +66,8 @@ pub struct Config {
     pub trace: Option<String>,
     /// who shares a disk with whom: one transfer per other supernode
     pub supers: Supernodes,
+    /// modules whose valid bundles are already installed from the build cache
+    pub initial_have: BTreeSet<String>,
 }
 
 /// The messages peers exchange. `workload: None` is a give-up; it is
@@ -264,7 +266,8 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let mut trace = Trace::open(cfg.trace.as_deref(), me)?;
     trace.write(
         json!({"ev": "run", "role": "peer", "protocol": "p2p", "n": cfg.n,
-                       "workers": n_peers, "modules": dag.modules.len()}),
+                       "workers": n_peers, "modules": dag.modules.len(),
+                       "cached": cfg.initial_have.len()}),
     );
     let mut events = cfg
         .events
@@ -280,7 +283,8 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         }
     };
     log(
-        json!({"ev": "start", "node": me, "workers": n_peers, "modules": dag.modules.len(), "n": cfg.n}),
+        json!({"ev": "start", "node": me, "workers": n_peers, "modules": dag.modules.len(),
+               "cached": cfg.initial_have.len(), "n": cfg.n}),
     );
     let cost = |m: &str| {
         cfg.costs
@@ -289,17 +293,23 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             .with_context(|| format!("no cost w({m})"))
     };
 
-    let mut have: BTreeSet<String> = BTreeSet::new();
+    let mut have: BTreeSet<String> = cfg.initial_have.clone();
     let mut missing: BTreeMap<&str, usize> = dag
         .deps
         .iter()
-        .map(|(m, d)| (m.as_str(), d.len()))
+        .map(|(m, d)| {
+            (
+                m.as_str(),
+                d.iter().filter(|x| !have.contains(x.as_str())).count(),
+            )
+        })
         .collect();
-    let mut queue: VecDeque<String> = missing
-        .iter()
-        .filter(|(_, k)| **k == 0)
-        .map(|(m, _)| m.to_string())
-        .collect();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for (m, k) in &missing {
+        if *k == 0 && !have.contains(*m) {
+            queue.push_back((*m).to_string());
+        }
+    }
     // my open requests (at most MAX_OPEN_REQUESTS)
     let mut open: BTreeSet<String> = BTreeSet::new();
     let mut running: BTreeMap<String, u64> = BTreeMap::new(); // my running jobs -> w(v)

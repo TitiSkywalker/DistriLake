@@ -127,7 +127,7 @@ Two images are involved, both built with podman on a machine that can reach the 
 | toolchain | `build-toolchain-image.sh <lean-version> <base> <tag>` | official Lean toolchain at `/opt/lean` + `dlake`; `<lean-version>` must equal the project's `lean-toolchain` |
 | data | `build-data-image.sh <project> <dlake> <tag>` | the project tree (without `.lake/build`) and its `.lake/packages` at `/opt/flt/project`, the DAG at `/opt/flt/project.dlake` |
 
-The toolchain tarball is split into ~700 MB chunks and the data image into chunks of the same size: each becomes one layer, so a mirror or relay that cannot carry a multi-GB layer never has to. The data image excludes the project's own build output, `.git`, and the intermediate `.c`/`.trace` files; the `.olean`, `.olean.server`, `.olean.private`, `.ilean` and `.ir` files are all needed when a module is imported, so they stay.
+The toolchain tarball is split into ~700 MB chunks and the data image into chunks of the same size: each becomes one layer, so a mirror or relay that cannot carry a multi-GB layer never has to. The data image excludes the project's own `.lake/build` and `.git`; the dependency packages keep their Lake build output, including `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.c` and `.trace`. Lake checks that output and its records before it agrees a dependency or module is current.
 
 Pushing an image to a private registry, optionally with a relay in between:
 
@@ -160,7 +160,7 @@ NAME=migrate-image IMAGE=<data-image> PVC=<pvc> NAMESPACE=<ns> DATA_DIR=/stage/p
   scripts/render.sh k8s/migrate.yaml | kubectl apply -f -
 ```
 
-`packages.tar` must be unpacked into a **real** `.lake/packages` directory. The `.dlake` fingerprint hashes every `.lean` under the project, packages included; a symlink to the packages changes the fingerprint and `dlake build` refuses the run.
+The example unpacks `packages.tar` into a real `.lake/packages` directory. Keep that tree identical on every peer: the `.dlake` fingerprint includes each dependency package's `lake-manifest.json` and `lean-toolchain`, and the packages must keep their Lake build records (including `.trace` files) so Lake treats them as current.
 
 ## Running a build
 
@@ -193,3 +193,50 @@ target/release/dlake-sim PROJECT.dlake --protocol 4 --slots 4 --sweep 8,16,32,64
 ```
 
 For the 60,475-module project the simulator predicted 46.65 busy cores of 64 at 16 pods x 4 slots, and the cluster run measured 46.02; makespan 11.9 ks predicted against 12.1 ks measured when it was told the measured 6.98 G/s per slot.
+
+## Module cache
+
+A successful `distrilake build` records, in the `.dlake`, each module's input hash and the files
+that form its bundle under `.lake/build`: the main `.olean` and its `.olean.server` /
+`.olean.private` sidecars when Lean produced them, the `.ilean`, the generated `.c`, and the
+`.trace` Lake wrote. The `run.yaml` Job uses `<DATA_DIR>/project.dlake` as its `lean_dag`, so
+after a successful run that file on the PVC already contains the current cache entries.
+The project's `.lake/build` stays in each peer's scratch; the data image above deliberately
+excludes it.
+
+A module is reusable only when its input hash (source, compile settings, toolchain, lakefile,
+manifest, dependency packages and recursive project imports) still matches, its recorded
+bundle has the required files present, and all of its project dependencies are reusable; see
+the [interface documentation](../doc/interface.md#module-cache). An edited module therefore
+makes itself and its transitive importers misses.
+
+To warm-start a later run, every pod must start with the same copy of the project's
+`.lake/build` snapshot together with the refreshed `.dlake`. The example's source and package
+tars do not carry the project build, so add a snapshot step before the peers start: either make
+a custom data image that includes the project's `.lake/build`, or put a tar of the bundle files
+on the PVC and extract it in the localize init container, for example:
+
+```bash
+mkdir -p /scratch/project/.lake/build
+tar -C /scratch/project/.lake/build -xf <cache-snapshot>.tar
+```
+
+The snapshot needs the project's module bundles (the main `.olean`, the optional
+`.olean.server`/`.olean.private` sidecars, `.ilean`, `.c` and `.trace`); dependency packages
+still come from `packages.tar` with their own Lake build records. Use the snapshot and
+`.dlake` from the same successful run, and give every peer the same files. The snapshot can be
+produced from the bundle files listed in the refreshed `.dlake`; no `.setup.json` or other
+intermediate files are needed.
+
+The shipped Job writes the refreshed `.dlake` to the PVC but does not save the project's
+`.lake/build` snapshot. Add a save step to the peer container (or build the snapshot from a
+completed project tree outside the cluster) to make the next run warm-start.
+
+With a matching snapshot, `dlake build` compiles only cache misses: changed modules and their
+transitive importers, plus any module whose files are missing. Cached modules are not
+scheduled, voted on, or transferred. Without a snapshot the run is a normal cold build, in
+which every module is a miss. The cache is optional: remove the project build (or start from a
+`.dlake` without bundles) to force a full build.
+
+The trace's `run` record reports how many modules were cached, and a later `lake build` or
+`lake comparator` in the project sees the `.trace` in each bundle as up to date.

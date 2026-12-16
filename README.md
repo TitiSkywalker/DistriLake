@@ -21,7 +21,7 @@ DistriLake is a fully peer-to-peer distributed compiler for Lean 4. Every machin
 
 Requirements:
 
-- Linux and a Lean 4 toolchain
+- Linux and a Lean 4 toolchain; module builds use its `lake` so the bundle carries Lake's `.trace`
 - Rust
 - The perf tool for measuring module costs (optional)
 
@@ -70,11 +70,11 @@ We have precomputed .dlake files for NavierStokesAndEuler and Fermat's Last Theo
 | [NavierStokesAndEuler](https://github.com/openai/NavierStokesAndEuler) | f9e8bc5 | 2,659 | [NavierStokesAndEuler.dlake](benchmarks/NavierStokesAndEuler.dlake) |
 | [Fermat's Last Theorem](https://github.com/anthropics/fermats-last-theorem) | 6e837e75 | 60,475 | [fermats-last-theorem.dlake](benchmarks/fermats-last-theorem.dlake) |
 
-The NavierStokesAndEuler file uses the upstream toolchain. The Fermat's Last Theorem file pins lean-toolchain to v4.33.0 (the upstream commit pins v4.33.1). Each .dlake file is tied to its project sources, dependency manifests, and toolchain; DistriLake checks the fingerprint before building and refuses to run on a mismatched checkout.
+The NavierStokesAndEuler file uses the upstream toolchain. The Fermat's Last Theorem file pins lean-toolchain to v4.33.0 (the upstream commit pins v4.33.1). Each .dlake file is tied to its project sources, dependency manifests, and toolchain. Both `dlake check` and `dlake build` derive the current DAG and costs from the sources; `dlake build` also refreshes a stale .dlake and reuses only the cached bundles whose inputs still match.
 
 ## How it works
 
-Peers connect to each other in a full mesh. When a module is ready, its peer broadcasts a request with its current workload. Every peer votes once per round, and the least-loaded requester wins, with ties going to the lower peer index. The winner compiles the module and broadcasts its `.olean` files: the main `.olean` plus the `.olean.server` and `.olean.private` sidecars when Lean produces them. Each peer has up to n compile slots and at most one active request. Peers that share a disk can be grouped into a supernode, so each bundle is sent once per group and read locally by its members. See the [protocol](doc/protocol.md) for details.
+Peers connect to each other in a full mesh. When a module is ready, its peer broadcasts a request with its current workload. Every peer votes once per round, and the least-loaded requester wins, with ties going to the lower peer index. The winner compiles the module through Lake and broadcasts its bundle: the main `.olean` plus the `.olean.server` and `.olean.private` sidecars when Lean produces them, the `.ilean`, the generated `.c`, and the `.trace`. Each peer has up to n compile slots and at most one active request. Peers that share a disk can be grouped into a supernode, so each bundle is sent once per group and read locally by its members. See the [protocol](doc/protocol.md) for details.
 
 ## Kubernetes
 

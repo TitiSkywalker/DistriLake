@@ -47,3 +47,55 @@ fn profile_carries_roots_and_their_imports_into_the_dag() {
         .collect();
     assert_eq!(modules, want);
 }
+
+#[cfg(unix)]
+#[test]
+fn profile_keeps_bundle_records_for_current_modules() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use dlake_core::dlake::{BundleEntry, Dlake};
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    std::fs::write(
+        root.join("lakefile.toml"),
+        "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.34.0\n").unwrap();
+    std::fs::write(root.join("P.lean"), "import P.Sub\n").unwrap();
+    std::fs::create_dir_all(root.join("P")).unwrap();
+    std::fs::write(root.join("P/Sub.lean"), "theorem s : True := trivial\n").unwrap();
+    let lean = root.join("lean");
+    std::fs::write(&lean, "#!/bin/sh\ncat >/dev/null\nprintf '{}'\n").unwrap();
+    std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = root.join("project.dlake");
+    let make = || dlake_core::dlake::Profile {
+        root: root.to_path_buf(),
+        lean: lean.clone(),
+        costs: false,
+        jobs: 1,
+        events: None,
+        out: out.clone(),
+        resume: false,
+        resume_from: None,
+    };
+    dlake_core::dlake::profile(make()).unwrap();
+    let mut dl = Dlake::load_unchecked(&out).unwrap();
+    for m in ["P", "P.Sub", "P.Gone"] {
+        dl.bundles.insert(
+            m.to_string(),
+            BundleEntry {
+                hash: format!("hash-{m}"),
+                files: vec![format!("lib/lean/{}.olean", m.replace('.', "/"))],
+            },
+        );
+    }
+    dl.save(&out).unwrap();
+
+    dlake_core::dlake::profile(make()).unwrap();
+    let after = Dlake::load_unchecked(&out).unwrap();
+    assert_eq!(after.bundles["P"].hash, "hash-P");
+    assert!(after.bundles.contains_key("P.Sub"));
+    assert!(!after.bundles.contains_key("P.Gone"));
+}

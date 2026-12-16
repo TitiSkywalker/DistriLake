@@ -4,7 +4,7 @@ DistriLake compiles a Lean project across $N$ peers with no manager. Each peer h
 
 ## Model
 
-A Lean project is modeled as a DAG $G = (V, E)$. Each node $v \in V$ is a Lean module, and an edge $(u, v) \in E$ means that $v$ imports $u$. Let $w(v)$ be the total instructions needed to compile module $v$ end to end (one Lean process, all threads). Compiling $v$ produces the .olean* files that form bundle $b(v)$; let $s(v)$ be its size.
+A Lean project is modeled as a DAG $G = (V, E)$. Each node $v \in V$ is a Lean module, and an edge $(u, v) \in E$ means that $v$ imports $u$. Let $w(v)$ be the total instructions needed to compile module $v$ end to end (one Lean process, all threads). Compiling $v$ produces the .olean* files, the `.ilean`, the generated `.c`, and the `.trace` that together form bundle $b(v)$; let $s(v)$ be its size.
 
 Lean compiles module $v$ from its import closure: a peer must hold $b(u)$ for every module $u$ that $v$ imports, directly or transitively. DistriLake therefore splits work among peers, collects the bundles, and syncs them. The DAG is parsed from each module's import header, and a full build or profile supplies $w(v)$ and $s(v)$.
 
@@ -40,3 +40,27 @@ A supernode is a group of peers that share one disk. With supernodes, bundles ar
 - When a peer receives $b(v)$, it writes the bundle to its build directory on the shared disk. A peer that receives only a notification treats $b(v)$ as arrived once it is visible on its own shared disk, and reads it from there. While it waits for the file, it keeps servicing votes, bundles and compile-failure notices, so a failed build is reported instead of a notification timeout.
 
 Each peer compiles in its supernode's project directory and reads bundles from the shared disk, so a bundle is installed once per supernode and then serves every member. This reduces network traffic without changing the scheduling protocol: per module, the bundle crosses the network once per other supernode, while all other peers receive only a notification.
+
+## Module cache
+
+A `.dlake` file may carry a cached bundle for each module. Before opening any connections, each
+peer recomputes the DAG and the input hashes from its copies of the sources, settings,
+toolchain and packages, then validates the recorded bundles. A module is held from the start
+only when its recorded hash matches the current hash, the record lists the bundle's required
+files (the main `.olean`, `.ilean`, `.c` and `.trace`), every listed file is present, and all
+of its project imports are held too. A changed source, compile setting, dependency or missing
+file therefore makes that module and every module that depends on it a cache miss. `build`
+deletes the stale bundle files of those misses before the protocol starts.
+
+The protocol starts from the resulting set as already-held modules. Cached modules are never
+requested, voted on, compiled or transferred; missing modules go through the scheduling
+protocol exactly as in a cold build. Cache evaluation is local: the P2P handshake does not
+compare bundle snapshots or fetch a cached bundle from another peer. Every peer must therefore
+start from the same `.dlake` and `.lake/build` snapshot to derive the same held set and costs.
+With no valid bundles the held set is empty and nothing changes.
+
+At the end of a successful build each peer records the final bundle of every module in its
+`.dlake`, together with the current DAG, costs and fingerprint. The next run starts from that
+state. Cached modules do not appear as compile or transfer events in the merged trace; the
+`run` record reports their count. The interface's [Module cache](interface.md#module-cache)
+section describes the commands, validation rules and how to seed a cluster.

@@ -43,7 +43,7 @@
 //! Every node needs the project sources at --root with its dependencies prebuilt under
 //! .lake/packages.
 
-use dlake_core::{config, costs, dag, dlake, trace, workspace};
+use dlake_core::{cache, config, costs, dag, dlake, trace, workspace};
 use dlake_net::comm;
 use dlake_protocols::{merge_trace, p2p};
 
@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use dlake_net::proto::Hello;
@@ -365,6 +365,7 @@ fn peer_cmd(a: PeerArgs) -> Result<()> {
             events: a.cluster.events,
             hello,
             trace: a.cluster.trace,
+            initial_have: BTreeSet::new(),
         },
         dag,
         ws,
@@ -373,51 +374,37 @@ fn peer_cmd(a: PeerArgs) -> Result<()> {
 
 // ---- dlake: the user-facing API of doc/interface.md --------------------------------------
 
-struct Inputs {
+/// Everything `check` and `build` need: the project, the `.dlake` cache state refreshed
+/// against the current sources, and the hello that pins the DAG and costs the run will use.
+struct PreparedInputs {
     ws: workspace::Workspace,
-    dl: dlake::Dlake,
-    dag: dag::Dag,
-    costs: BTreeMap<String, u64>,
+    prepared: cache::Prepared,
     hello: Hello,
 }
 
-/// Everything `check` and `build` need: the project, its `.dlake`, and the hello that pins what
-/// this node is about to build.
-fn inputs(cfg: &config::Config) -> Result<Inputs> {
+/// Evaluate the current project and the `.dlake` cache without writing anything. `build` passes
+/// `prune = true` to also delete invalid bundles before P2P; `check` leaves them in place.
+fn prepared_inputs(cfg: &config::Config, prune: bool) -> Result<PreparedInputs> {
     let lean = cfg.lean.clone().unwrap_or_else(default_lean);
     let ws = workspace::Workspace::open(&cfg.project, &lean)?;
-    let dl = dlake::Dlake::load(&cfg.dlake, &ws.src_root)?;
-    let now = dlake::fingerprint(&ws.root, &ws.src_root, &ws.libs)?;
-    if now != dl.fingerprint {
-        let dag_mismatch = dl.dag().ok().map(|d| dlake::dag_mismatch(&d, &ws));
-        let detail = match dag_mismatch {
-            Some(Ok(m)) if !m.is_empty() => format!("; DAG differs: {}", m.join(", ")),
-            _ => String::new(),
-        };
-        bail!(
-            "{} was made from a different project (fingerprint {} there, {} now){detail}: \
-             re-run `dlake profile`",
-            cfg.dlake.display(),
-            dl.fingerprint,
-            now
-        );
-    }
-    let dag = dl.dag()?;
+    let old = dlake::Dlake::load_unchecked(&cfg.dlake)?;
+    let prepared = if prune {
+        cache::prepare(&ws, &old, Some(&ws.lean))?
+    } else {
+        cache::plan(&ws, &old, Some(&ws.lean))?
+    };
     let hello = Hello {
-        dag: dag.fingerprint(),
+        dag: prepared.dag.fingerprint(),
         costs: Some(dag::fingerprint(
-            serde_json::to_string(&dl.costs)?.as_bytes(),
+            serde_json::to_string(&prepared.costs)?.as_bytes(),
         )),
-        project: Some(now),
+        project: Some(prepared.fingerprint.clone()),
         supernodes: Some(cfg.supernodes.fingerprint()),
         token: cfg.secret.clone(),
     };
-    let costs = dl.costs.clone();
-    Ok(Inputs {
+    Ok(PreparedInputs {
         ws,
-        dl,
-        dag,
-        costs,
+        prepared,
         hello,
     })
 }
@@ -448,11 +435,12 @@ fn profile_cmd(a: ProfileArgs) -> Result<()> {
     })
 }
 
-/// `dlake check`: this node's inputs are self-consistent, and every node it must talk to agrees
-/// on the project, the DAG and w(v). It binds and connects exactly as `build` will.
+/// `dlake check`: every node it must talk to agrees on the current project, the DAG the build
+/// will refresh to, and w(v). The cache plan is evaluated without deleting bundles or rewriting
+/// the `.dlake`; it binds and connects exactly as `build` will.
 fn check(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
-    let i = inputs(&cfg)?;
+    let i = prepared_inputs(&cfg, false)?;
     let wait = std::time::Duration::from_secs(120);
     let addrs = &cfg.peers;
     let me = cfg.id;
@@ -487,7 +475,11 @@ fn check(path: &Path) -> Result<()> {
         let node = peer.node();
         eprintln!("check: peer {node} agrees on the project, the DAG and w(v)");
     }
-    println!("check ok: node {}, {} modules", cfg.id, i.dag.modules.len());
+    println!(
+        "check ok: node {}, {} modules",
+        cfg.id,
+        i.prepared.dag.modules.len()
+    );
     Ok(())
 }
 
@@ -495,8 +487,8 @@ fn check(path: &Path) -> Result<()> {
 /// the whole run's trace in `save_trace`.
 fn build(path: &Path) -> Result<()> {
     let cfg = config::Config::load(path)?;
-    let i = inputs(&cfg)?;
-    if !i.dl.has_costs {
+    let i = prepared_inputs(&cfg, true)?;
+    if !i.prepared.has_costs {
         eprintln!(
             "warning: {} was profiled with --no-cost (w(v) = 1 everywhere): the weighted \
              P2P scheduling has nothing to weigh",
@@ -514,13 +506,13 @@ fn build(path: &Path) -> Result<()> {
         .map(|p| p.with_extension("events").to_string_lossy().into_owned())
         .unwrap_or_else(|| "build.events".to_string());
     let supers = cfg.supernodes.clone();
-    let Inputs {
+    let PreparedInputs {
         ws,
-        dl: _,
-        dag,
-        costs,
+        prepared,
         hello,
     } = i;
+    let dag = prepared.dag.clone();
+    let costs = prepared.costs.clone();
 
     p2p::run(
         p2p::Config {
@@ -532,10 +524,16 @@ fn build(path: &Path) -> Result<()> {
             events: Some(events),
             hello: hello.clone(),
             trace: trace.clone(),
+            initial_have: prepared.valid.clone(),
         },
         dag,
-        ws,
+        ws.clone(),
     )?;
+
+    // Every peer now holds every module. Record the current bundles in the .dlake so the next
+    // run can reuse them; each peer writes its own copy for the external collector to fetch.
+    let updated = prepared.finish(&ws)?;
+    updated.save(&cfg.dlake)?;
 
     if let (Some(out), Some(local)) = (&cfg.trace, &node_trace) {
         merge_trace::run(&cfg.peers, cfg.id, hello, local, Some(out))?;

@@ -10,8 +10,8 @@
 //! P2P, peer <-> peer: see p2p.rs (vote, bundle, ready, failed, failure_seen, complete).
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
-//! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every
-//! node installs them under its own workspace.
+//! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "lib/lean/A/B.ilean",
+//! "lib/lean/A/B.trace", "ir/A/B.c"), so every node installs them under its own workspace.
 
 use std::io::{self, Read, Write};
 use std::path::Path;

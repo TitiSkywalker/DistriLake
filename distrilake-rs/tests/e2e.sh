@@ -40,9 +40,13 @@ ok_or_die() { "$@" || { tail -3 $T/$2/*.err; echo "$2: build failed"; exit 1; };
 
 same_outputs() {   # same_outputs label first last
   for m in $MODS; do
-    f=.lake/build/lib/lean/${m//.//}.olean
-    for i in $(seq $(($2 + 1)) $3); do
-      cmp -s $T/$1/n$2/$f $T/$1/n$i/$f || { echo "$1: $m differs between n$2 and n$i"; exit 1; }
+    for f in .lake/build/lib/lean/${m//.//}.olean \
+             .lake/build/lib/lean/${m//.//}.ilean \
+             .lake/build/lib/lean/${m//.//}.trace \
+             .lake/build/ir/${m//.//}.c; do
+      for i in $(seq $(($2 + 1)) $3); do
+        cmp -s $T/$1/n$2/$f $T/$1/n$i/$f || { echo "$1: $f differs between n$2 and n$i"; exit 1; }
+      done
     done
   done
 }

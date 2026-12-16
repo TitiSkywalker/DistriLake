@@ -5,7 +5,8 @@
 #
 # usage: build-data-image.sh <project-dir> <dlake-file> <out-tag> [extra split-tree args]
 #   e.g. build-data-image.sh ~/projects/myproj ~/projects/myproj.dlake myproj-data:v1
-#        extra args are passed to split-tree.py, e.g. --exclude-suffix .c
+#        extra args are passed to split-tree.py; do not drop files under .lake/packages
+#        (.c and .trace included): Lake needs them to see dependencies as up to date.
 # environment: WORK = scratch dir (default ./.build/data), MAX_MB = chunk size (700)
 set -euo pipefail
 PROJ="${1:?project dir}"

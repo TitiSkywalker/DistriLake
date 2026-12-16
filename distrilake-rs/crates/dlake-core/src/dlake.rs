@@ -1,27 +1,34 @@
 //! The `.dlake` input file and `distrilake profile` (doc/interface.md).
 //!
-//! A `.dlake` file is what `distrilake build` reads on every node: the project's DAG, w(v), and the
-//! fingerprint of the project those were made from. JSON:
+//! A `.dlake` file is what `distrilake build` reads on every node: the project's DAG, w(v), the
+//! fingerprint of the project those were made from, and optionally the last build's module
+//! bundles for incremental reuse. JSON:
 //!
 //!   {"version": 2,
 //!    "fingerprint": "<blake3 hex>",  project + packages + toolchain, see `fingerprint`
 //!    "has_costs": true,             false when profiled with --no-cost (w(v) = 1)
 //!    "modules": {"A": ["A.B"], "A.B": []},   the DAG: module -> its direct imports
-//!    "costs":   {"A": 123456, "A.B": 78901}} w(v), instructions
+//!    "costs":   {"A": 123456, "A.B": 78901}, w(v), instructions
+//!    "bundles": {"A": {"hash": "<blake3 hex>", "files": ["lib/lean/A.olean", "ir/A.c", ...]}}}
 //!
-//! `distrilake check` recomputes the fingerprint and refuses a `.dlake` made from a different
-//! project, so a stale DAG or stale w(v) cannot silently reach a build.
+//! `distrilake check` evaluates the same current plan as `build` without touching the files, so
+//! a stale `.dlake` after a source edit is usable. `distrilake build` recomputes the current DAG,
+//! reuses the recorded bundles whose inputs and files still match, deletes the rest (and their
+//! dependents), resets the costs of misses to 1 when the project fingerprint changed, and writes
+//! the refreshed DAG/costs/bundles back after a successful build. Re-running `profile` refreshes
+//! the DAG/costs and keeps the bundle records for modules that are still in the DAG.
 //!
-//! The project fingerprint is blake3; version 1 files were fingerprinted with FNV-1a. An old
-//! `.dlake` is therefore no longer accepted (its fingerprint cannot match): that is intended,
-//! the hash change is a fingerprint change, and the version bump says so explicitly instead of
-//! failing later as an unexplained "different project".
+//! The project fingerprint is blake3; version 1 files were fingerprinted with FNV-1a and are
+//! refused at load, so an old `.dlake` fails explicitly instead of being later mistaken for a
+//! stale-but-refreshable file.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use blake3::Hasher;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
@@ -31,6 +38,14 @@ use crate::workspace::Workspace;
 
 pub const VERSION: u64 = 2;
 
+/// A cached module bundle recorded in the `.dlake`: the hash of the module's inputs and the
+/// `.olean*`, `.ilean`, `.c` and `.trace` files (relative to `.lake/build`) that form its bundle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BundleEntry {
+    pub hash: String,
+    pub files: Vec<String>,
+}
+
 pub struct Dlake {
     /// fingerprint of the project this file was made from
     pub fingerprint: String,
@@ -38,6 +53,8 @@ pub struct Dlake {
     pub has_costs: bool,
     pub deps: BTreeMap<String, Vec<String>>,
     pub costs: BTreeMap<String, u64>,
+    /// module -> cached bundle; absent in older `.dlake` files, which have no cache
+    pub bundles: BTreeMap<String, BundleEntry>,
 }
 
 impl Dlake {
@@ -57,17 +74,78 @@ impl Dlake {
             "has_costs": self.has_costs,
             "modules": self.deps,
             "costs": self.costs,
+            "bundles": self.bundles,
         })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(&self.to_json())?;
-        std::fs::write(path, text + "\n").with_context(|| format!("writing {}", path.display()))
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".dlake-")
+            .tempfile_in(dir)
+            .with_context(|| format!("creating a temp file next to {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0o644);
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        tmp.write_all(text.as_bytes())?;
+        tmp.write_all(b"\n")?;
+        tmp.persist(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
     }
 
-    /// Load and check against the project at `root`: every module has a source, every module
-    /// has a cost, and the fingerprint matches what the project currently is.
+    /// Load and check against the project at `root`: every module has a source and every
+    /// module has a cost. The incremental `check` command uses [`Self::load_unchecked`] instead
+    /// because the `.dlake` may be stale and will be refreshed by the following build.
     pub fn load(path: &Path, root: &Path) -> Result<Dlake> {
+        let dl = Self::read(path)?;
+        let dag = dl.dag()?;
+        for m in &dag.modules {
+            let src = root.join(format!("{}.lean", m.replace('.', "/")));
+            ensure!(
+                src.is_file(),
+                "{m} is in {} but {} is missing (stale DAG?)",
+                path.display(),
+                src.display()
+            );
+        }
+        // the set, not its size: a missing cost would otherwise surface only on a node
+        for m in &dag.modules {
+            ensure!(
+                dl.costs.contains_key(m),
+                "{}: no cost for {m} (stale .dlake?)",
+                path.display()
+            );
+        }
+        let modules: BTreeSet<&str> = dag.modules.iter().map(String::as_str).collect();
+        for m in dl.costs.keys() {
+            ensure!(
+                modules.contains(m.as_str()),
+                "{}: cost of {m}, which is not a module of the DAG",
+                path.display()
+            );
+        }
+        Ok(dl)
+    }
+
+    /// Load a `.dlake` for an incremental build. Its DAG, costs and bundles may be stale; the
+    /// build recomputes the project state from the sources and refreshes the file on success.
+    pub fn load_unchecked(path: &Path) -> Result<Dlake> {
+        Self::read(path)
+    }
+
+    fn read(path: &Path) -> Result<Dlake> {
         let v: Value = serde_json::from_slice(
             &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
         )
@@ -104,37 +182,32 @@ impl Dlake {
             })?;
             costs.insert(m.clone(), w);
         }
-        let dag = Dag::new(deps.iter().map(|(m, d)| (m.clone(), d.clone())).collect())?;
-        for m in &dag.modules {
-            let src = root.join(format!("{}.lean", m.replace('.', "/")));
-            ensure!(
-                src.is_file(),
-                "{m} is in {} but {} is missing (stale DAG?)",
-                path.display(),
-                src.display()
-            );
-        }
-        // the set, not its size: a missing cost would otherwise surface only on a node
-        for m in &dag.modules {
-            ensure!(
-                costs.contains_key(m),
-                "{}: no cost for {m} (stale .dlake?)",
-                path.display()
-            );
-        }
-        let modules: BTreeSet<&str> = dag.modules.iter().map(String::as_str).collect();
-        for m in costs.keys() {
-            ensure!(
-                modules.contains(m.as_str()),
-                "{}: cost of {m}, which is not a module of the DAG",
-                path.display()
-            );
+        let mut bundles = BTreeMap::new();
+        if let Some(b) = v.get("bundles") {
+            for (m, e) in b
+                .as_object()
+                .with_context(|| format!("{}: bundles must be an object", path.display()))?
+            {
+                let hash = e["hash"]
+                    .as_str()
+                    .with_context(|| format!("{}: bundle of {m} has no hash", path.display()))?;
+                let files: Vec<String> = serde_json::from_value(e["files"].clone())
+                    .with_context(|| format!("{}: files of bundle {m}", path.display()))?;
+                bundles.insert(
+                    m.clone(),
+                    BundleEntry {
+                        hash: hash.to_string(),
+                        files,
+                    },
+                );
+            }
         }
         let dl = Dlake {
             fingerprint,
             has_costs,
             deps,
             costs,
+            bundles,
         };
         Ok(dl)
     }
@@ -265,6 +338,15 @@ pub fn profile(cfg: Profile) -> Result<()> {
         // every module equally heavy: V1/V2 do not use w(v); V3/V4 warn
         dag.modules.iter().map(|m| (m.clone(), 1u64)).collect()
     };
+    // Re-profiling refreshes the DAG and the costs; keep the previous build's bundle records
+    // for modules that are still in the DAG. `build` validates them against the new hashes and
+    // files, so this only preserves cache entries, it never trusts them blindly.
+    let bundles = Dlake::load_unchecked(&cfg.out)
+        .map(|old| old.bundles)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(m, _)| dag.deps.contains_key(m))
+        .collect();
     let dl = Dlake {
         fingerprint: fp,
         has_costs: cfg.costs,
@@ -274,6 +356,7 @@ pub fn profile(cfg: Profile) -> Result<()> {
             .map(|(m, d)| (m.clone(), d.clone()))
             .collect(),
         costs,
+        bundles,
     };
     dl.save(&cfg.out)?;
     eprintln!(
@@ -343,6 +426,7 @@ mod tests {
                 .map(|(m, d)| (m.clone(), d.clone()))
                 .collect(),
             costs,
+            bundles: BTreeMap::new(),
         };
         let path = dir.join("p.dlake");
         dl.save(&path).unwrap();
@@ -360,6 +444,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn bundle_mapping_round_trips_and_is_optional() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.dlake");
+        let dl = Dlake {
+            fingerprint: "fp".into(),
+            has_costs: false,
+            deps: BTreeMap::new(),
+            costs: BTreeMap::new(),
+            bundles: BTreeMap::from([(
+                "P".to_string(),
+                BundleEntry {
+                    hash: "h".into(),
+                    files: vec!["lib/lean/P.olean".into()],
+                },
+            )]),
+        };
+        dl.save(&path).unwrap();
+        assert_eq!(Dlake::load_unchecked(&path).unwrap().bundles, dl.bundles);
+
+        // version-2 files written before the bundle cache have no "bundles" field
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("bundles");
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(Dlake::load_unchecked(&path).unwrap().bundles.is_empty());
+    }
+
     /// A project with modules `P` and `P.A`, and a saved `.dlake` carrying `costs`.
     fn dlake_with_costs(tag: &str, costs: &[(&str, u64)]) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("dl-dlake-{tag}-{}", std::process::id()));
@@ -375,6 +486,7 @@ mod tests {
                 .map(|(m, d)| (m.clone(), d.clone()))
                 .collect(),
             costs: costs.iter().map(|(m, w)| ((*m).to_string(), *w)).collect(),
+            bundles: BTreeMap::new(),
         };
         let path = dir.join("p.dlake");
         dl.save(&path).unwrap();
@@ -507,6 +619,7 @@ mod tests {
                 has_costs: false,
                 deps: BTreeMap::new(),
                 costs: BTreeMap::new(),
+                bundles: BTreeMap::new(),
             }
             .to_json()["version"],
             VERSION

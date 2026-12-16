@@ -5,14 +5,15 @@
 # Secrets, so peers find each other through files on the shared PVC: every pod writes its
 # pod IP to <stage>/rendezvous/<name>/addr-<peer> and waits until all __PEERS__ exist.
 #
-# The dataset must already be on the PVC, produced by k8s/migrate.yaml:
+# The cold dataset must already be on the PVC, produced by k8s/migrate.yaml:
 #   __DATA_DIR__/sources.tar     project tree without .lake/packages
 #   __DATA_DIR__/packages.tar    .lake/packages with its build output
-#   __DATA_DIR__/project.dlake   the DAG (dlake profile --no-cost plus the costs)
+#   __DATA_DIR__/project.dlake   DAG, costs and cache bundles; refreshed after each run
 #
-# The tars are unpacked into each pod's local scratch. packages must end up as a real
-# directory, not a symlink: the .dlake fingerprint hashes every .lean file under the
-# project, packages included, so a symlinked tree is rejected as "a different project".
+# The tars are unpacked into each pod's local scratch. Keep the packages tree identical on
+# every peer: the .dlake fingerprint includes each package's lake-manifest.json and
+# lean-toolchain. For a warm start, also seed the project's .lake/build snapshot; see
+# "Module cache" in example/README.md.
 apiVersion: batch/v1
 kind: Job
 metadata: {name: __NAME__, namespace: __NAMESPACE__}

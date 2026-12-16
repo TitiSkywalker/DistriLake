@@ -111,7 +111,7 @@ fn row(m: &str, c: &Compiled, u: u64, k: u64, start: f64, h: &str) -> String {
 /// contains the keys of its direct imports, recursively: changing a dependency invalidates
 /// the module even when its own source is untouched. A fix to one file costs that file and its
 /// dependents, not the whole checkpoint.
-fn module_keys(ws: &Workspace, dag: &Dag) -> Result<BTreeMap<String, String>> {
+pub(crate) fn module_keys(ws: &Workspace, dag: &Dag) -> Result<BTreeMap<String, String>> {
     fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);

@@ -1,7 +1,7 @@
 //! A node's view of the Lean project: where sources and outputs live, how to call `lean`.
 //!
 //! Outputs follow Lake's layout, so a finished workspace is a normal Lake build directory:
-//!   <root>/.lake/build/lib/lean/A/B.olean (+ .olean.private / .olean.server), .ilean
+//!   <root>/.lake/build/lib/lean/A/B.olean (+ .olean.private / .olean.server), .ilean, .trace
 //!   <root>/.lake/build/ir/A/B.c
 //! Imports of dependency packages such as Mathlib are found through LEAN_PATH, built
 //! from <root>/.lake/packages/*/.lake/build/lib/lean (prebuilt on every node).
@@ -55,9 +55,13 @@ pub(crate) fn glob_matches(glob: &str, module: &str) -> bool {
     }
 }
 
+#[derive(Clone)]
 pub struct Workspace {
     pub root: PathBuf,
     pub lean: PathBuf,
+    /// The Lake of the same toolchain: module builds go through it so they produce the `.trace`
+    /// files later `lake build` and `lake comparator` use to see the outputs as up to date.
+    pub lake: PathBuf,
     pub build: PathBuf,
     /// where the project's sources live: <root>, or <root>/<srcDir> when lakefile.toml sets one
     pub src_root: PathBuf,
@@ -85,6 +89,15 @@ impl Workspace {
             .canonicalize()
             .with_context(|| format!("workspace {}", root.display()))?;
         let build = root.join(".lake/build");
+        let lake = {
+            let name = format!("lake{}", std::env::consts::EXE_SUFFIX);
+            let sibling = lean.with_file_name(&name);
+            if sibling.is_file() {
+                sibling
+            } else {
+                PathBuf::from(name)
+            }
+        };
         let mut paths = Vec::new();
         if let Ok(rd) = std::fs::read_dir(root.join(".lake/packages")) {
             let mut pkgs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -107,6 +120,7 @@ impl Workspace {
         Ok(Workspace {
             src_root,
             lean: lean.to_path_buf(),
+            lake,
             lean_path: paths.join(":"),
             build,
             libs,
@@ -167,7 +181,9 @@ impl Workspace {
         module.replace('.', "/")
     }
 
-    /// Everything besides a module's own source that changes what compiling it measures.
+    /// Everything besides a module's own source that changes what compiling it produces or
+    /// measures: the compiler invocation, the lakefile's settings, the toolchain, and the
+    /// dependency packages' manifests (which pin what those packages are).
     pub fn settings(&self) -> String {
         let mut s = String::new();
         for lib in &self.libraries {
@@ -182,6 +198,29 @@ impl Workspace {
         if let Ok(t) = std::fs::read_to_string(self.root.join("lean-toolchain")) {
             s.push_str(t.trim());
         }
+        for name in ["lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+            if let Ok(t) = std::fs::read_to_string(self.root.join(name)) {
+                s.push(';');
+                s.push_str(name);
+                s.push('=');
+                s.push_str(&t);
+            }
+        }
+        let pkgs = self.root.join(".lake/packages");
+        if let Ok(rd) = std::fs::read_dir(&pkgs) {
+            let mut names: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for name in names {
+                for f in ["lake-manifest.json", "lean-toolchain"] {
+                    if let Ok(t) = std::fs::read_to_string(pkgs.join(&name).join(f)) {
+                        s.push_str(&format!(";pkg/{name}/{f}={t}"));
+                    }
+                }
+            }
+        }
         s
     }
 
@@ -191,17 +230,121 @@ impl Workspace {
 
     /// Is the module's olean here — built on this node, or written to a disk it shares?
     /// Used when a supernode companion is told that a bundle is available without a transfer.
-    /// The main olean is installed last in a bundle, after its sidecars, so its presence also
-    /// means the whole bundle is there.
+    /// The main olean is installed last in a bundle, after every other file, so its presence
+    /// also means the whole bundle is there.
     pub fn has_module(&self, module: &str) -> bool {
         self.build
             .join(format!("lib/lean/{}.olean", Self::rel(module)))
             .is_file()
     }
 
-    /// Compile one module with `lean`.
+    /// The paths that make up a module's bundle, the main olean last. Whether a path exists is
+    /// left to the caller: sidecars exist only for module-system files.
+    fn bundle_paths(&self, module: &str) -> Vec<PathBuf> {
+        let rel = Self::rel(module);
+        vec![
+            self.build.join(format!("lib/lean/{rel}.olean.server")),
+            self.build.join(format!("lib/lean/{rel}.olean.private")),
+            self.build.join(format!("lib/lean/{rel}.ilean")),
+            self.build.join(format!("ir/{rel}.c")),
+            self.build.join(format!("lib/lean/{rel}.trace")),
+            self.build.join(format!("lib/lean/{rel}.olean")),
+        ]
+    }
+
+    /// The module's existing bundle files, the main olean last. Empty if the module has no
+    /// main olean, so a bundle is never installed without its completion marker.
+    pub fn bundle_files(&self, module: &str) -> Vec<PathBuf> {
+        let paths = self.bundle_paths(module);
+        if !paths.last().is_some_and(|p| p.is_file()) {
+            return Vec::new();
+        }
+        paths.into_iter().filter(|p| p.is_file()).collect()
+    }
+
+    /// The files a successful DistriLake compile produces and every complete bundle contains:
+    /// the main olean, its editor metadata (`.ilean`), generated C (`.c`) and the `.trace` that
+    /// Lake writes for the module. Sidecars exist only for module-system files.
+    pub fn required_bundle_files(&self, module: &str) -> Vec<String> {
+        let rel = Self::rel(module);
+        vec![
+            format!("lib/lean/{rel}.olean"),
+            format!("lib/lean/{rel}.ilean"),
+            format!("ir/{rel}.c"),
+            format!("lib/lean/{rel}.trace"),
+        ]
+    }
+
+    /// The module's bundle files relative to the build directory, sorted (the cache-mapping form).
+    pub fn bundle_relative_files(&self, module: &str) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .bundle_files(module)
+            .into_iter()
+            .filter_map(|p| {
+                p.strip_prefix(&self.build)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Are all files of a recorded bundle present and safe relative paths under the build dir?
+    pub fn has_bundle_files(&self, files: &[String]) -> bool {
+        files.iter().all(|f| {
+            let p = Path::new(f);
+            !p.is_absolute()
+                && p.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && self.build.join(p).is_file()
+        })
+    }
+
+    /// Remove every file of the module's bundle so it is compiled or fetched again.
+    pub fn remove_module_bundle(&self, module: &str) -> Result<()> {
+        for p in self.bundle_paths(module) {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile one module through Lake. Lake writes the module's `.trace`, so a later
+    /// `lake build` (including the one inside `lake comparator`) sees the outputs as current.
     pub fn compile(&self, module: &str) -> Result<Compiled> {
-        self.compile_with(module, None)
+        let target = format!("+{module}");
+        let t = std::time::Instant::now();
+        let out = Command::new(&self.lake)
+            .arg("build")
+            .arg(&target)
+            .env("LEAN", &self.lean)
+            .env("LAKE_OVERRIDE_LEAN", "true")
+            .env_remove("LEAN_PATH")
+            .current_dir(&self.root)
+            .output()
+            .with_context(|| {
+                format!(
+                    "running {} build {target} (Lake must be in the Lean toolchain next to {} \
+                     or on PATH)",
+                    self.lake.display(),
+                    self.lean.display()
+                )
+            })?;
+        let seconds = t.elapsed().as_secs_f64();
+        let mut log = out.stdout;
+        log.extend_from_slice(&out.stderr);
+        let rc = out.status.code().unwrap_or(1);
+        let files = self.bundle_files(module);
+        Ok(Compiled {
+            rc,
+            log,
+            seconds,
+            files,
+        })
     }
 
     /// Compile one module under `perf stat`, for `dlake costs` only: returns the result and
@@ -214,7 +357,7 @@ impl Workspace {
             .suffix(".perf")
             .tempfile()
             .context("creating a temp file for perf")?;
-        let c = self.compile_with(module, Some(perf.path()))?;
+        let c = self.compile_lean(module, Some(perf.path()))?;
         let text = std::fs::read_to_string(perf.path()).unwrap_or_default();
         drop(perf);
         match parse_perf(&text) {
@@ -229,7 +372,10 @@ impl Workspace {
         }
     }
 
-    fn compile_with(&self, module: &str, perf: Option<&Path>) -> Result<Compiled> {
+    /// Compile one module with `lean` directly, under `perf` when measuring its cost. Builds
+    /// use [`Workspace::compile`] (through Lake) so that they also write the `.trace`; this
+    /// path measures the compiler work itself without Lake's startup overhead.
+    fn compile_lean(&self, module: &str, perf: Option<&Path>) -> Result<Compiled> {
         let rel = Self::rel(module);
         let olean = self.build.join(format!("lib/lean/{rel}.olean"));
         let ilean = self.build.join(format!("lib/lean/{rel}.ilean"));
@@ -273,23 +419,14 @@ impl Workspace {
         let mut log = out.stdout;
         log.extend_from_slice(&out.stderr);
         let rc = out.status.code().unwrap_or(1);
-        // A bundle is the module's `.olean*` files: the main olean plus the `.olean.server`
-        // and `.olean.private` sidecars Lean writes for module-system files. Importers need
-        // those sidecars, so they travel with the olean. The `.ilean` (editor metadata) and
-        // `.c` (codegen output) do not.
+        // A bundle is what Lake emits for the module: the main olean and its `.olean.server` /
+        // `.olean.private` sidecars for module-system files, the `.ilean` editor metadata, the
+        // generated C file, and the `.trace`. The `lean` command above creates all but the
+        // trace; [`Workspace::compile`] uses Lake so the trace is written too.
         //
         // The main olean is listed last. Supernode companions watch for it with `has_module`,
-        // so installing the sidecars first makes it the completion marker for the bundle.
-        let mut files = Vec::new();
-        if olean.exists() {
-            for ext in ["olean.server", "olean.private"] {
-                let p = self.build.join(format!("lib/lean/{rel}.{ext}"));
-                if p.exists() {
-                    files.push(p);
-                }
-            }
-            files.push(olean.clone());
-        }
+        // so installing every other file first makes it the completion marker for the bundle.
+        let files = self.bundle_files(module);
         Ok(Compiled {
             rc,
             log,
@@ -745,11 +882,10 @@ mod compile_tests {
     use super::Workspace;
     use std::os::unix::fs::PermissionsExt;
 
-    /// The bundle carries the main olean and its `.olean.server` / `.olean.private` sidecars,
-    /// with the main olean last so it remains the "bundle installed" marker. The `.ilean` and
-    /// `.c` stay local.
+    /// The direct-lean path (used to measure compile costs) returns every output in the bundle,
+    /// with the main olean last.
     #[test]
-    fn bundles_the_olean_parts_with_the_main_olean_last() {
+    fn lean_compile_collects_every_output_with_the_main_olean_last() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("P")).unwrap();
         std::fs::write(
@@ -763,16 +899,79 @@ mod compile_tests {
             &lean,
             "#!/bin/sh\n\
              out=\n\
+             ilean=\n\
+             src=\n\
              while [ $# -gt 0 ]; do\n\
-               if [ \"$1\" = \"-o\" ]; then out=$2; shift 2; else shift; fi\n\
+               case \"$1\" in\n\
+                 -o) out=$2; shift 2;;\n\
+                 -i) ilean=$2; shift 2;;\n\
+                 -c) src=$2; shift 2;;\n\
+                 *) shift;;\n\
+               esac\n\
              done\n\
              [ -n \"$out\" ] || exit 2\n\
              printf olean > \"$out\"\n\
              printf server > \"$out.server\"\n\
-             printf private > \"$out.private\"\n",
+             printf private > \"$out.private\"\n\
+             printf ilean > \"$ilean\"\n\
+             printf c > \"$src\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ws = Workspace::open(d.path(), &lean).unwrap();
+        let c = ws.compile_lean("P", None).unwrap();
+        assert_eq!(c.rc, 0);
+        let files: Vec<String> = c
+            .files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&ws.build)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "lib/lean/P.olean.server",
+                "lib/lean/P.olean.private",
+                "lib/lean/P.ilean",
+                "ir/P.c",
+                "lib/lean/P.olean",
+            ]
+        );
+    }
+
+    /// Builds go through Lake so the module gets the `.trace` Lake's own up-to-date checks use.
+    #[test]
+    fn lake_compile_runs_the_module_target_and_bundles_the_trace() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("P")).unwrap();
+        std::fs::write(
+            d.path().join("lakefile.toml"),
+            "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("P.lean"), "module\n").unwrap();
+        let lean = d.path().join("lean");
+        let lake = d.path().join("lake");
+        std::fs::write(
+            &lake,
+            "#!/bin/sh\n\
+             [ \"$1\" = build ] || exit 2\n\
+             [ \"$2\" = +P ] || exit 2\n\
+             mkdir -p .lake/build/lib/lean .lake/build/ir\n\
+             printf olean > .lake/build/lib/lean/P.olean\n\
+             printf server > .lake/build/lib/lean/P.olean.server\n\
+             printf private > .lake/build/lib/lean/P.olean.private\n\
+             printf ilean > .lake/build/lib/lean/P.ilean\n\
+             printf c > .lake/build/ir/P.c\n\
+             printf trace > .lake/build/lib/lean/P.trace\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let ws = Workspace::open(d.path(), &lean).unwrap();
         let c = ws.compile("P").unwrap();
@@ -792,6 +991,9 @@ mod compile_tests {
             [
                 "lib/lean/P.olean.server",
                 "lib/lean/P.olean.private",
+                "lib/lean/P.ilean",
+                "ir/P.c",
+                "lib/lean/P.trace",
                 "lib/lean/P.olean",
             ]
         );

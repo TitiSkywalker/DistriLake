@@ -54,9 +54,13 @@ all check || fail "check with supernodes"
 all build || fail "build with supernodes"
 
 for m in $MODS; do
-  f=".lake/build/lib/lean/${m//.//}.olean"
-  [ -f "$T/g1/$f" ] || fail "group 1 has no $f"
-  [ -f "$T/g2/$f" ] || fail "group 2 has no $f"
+  for f in ".lake/build/lib/lean/${m//.//}.olean" \
+           ".lake/build/lib/lean/${m//.//}.ilean" \
+           ".lake/build/lib/lean/${m//.//}.trace" \
+           ".lake/build/ir/${m//.//}.c"; do
+    [ -f "$T/g1/$f" ] || fail "group 1 has no $f"
+    [ -f "$T/g2/$f" ] || fail "group 2 has no $f"
+  done
 done
 # one network bundle per module (the other group's representative) and two notices per module
 bundle=$(grep -h '"ev":"bundle"' $T/n*.events | wc -l)
