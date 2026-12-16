@@ -79,4 +79,90 @@ fi
 for p in $p1 $p2 $p3; do kill $p 2>/dev/null || true; wait $p 2>/dev/null || true; done
 grep -qi "supernode" $T/bad.log || fail "the refusal does not mention the partition"
 echo "mismatched partition: refused"
+
+# ---- a compile error with supernodes: every peer reports the compiler output
+B=$T/broken
+mkdir -p $B/g1 $B/g2
+cp -r $FIX/. $B/g1/; cp -r $FIX/. $B/g2/
+echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $B/g1/Toy/C.lean
+cp $B/g1/Toy/C.lean $B/g2/Toy/C.lean
+$BIN profile $B/g1 --no-cost --out $B/toy.dlake >/dev/null 2>&1 || fail "profile of the broken project"
+BP=$((33000 + RANDOM % 500))
+BADDRS='"127.0.0.1:'$BP'","127.0.0.1:'$((BP+1))'","127.0.0.1:'$((BP+2))'","127.0.0.1:'$((BP+3))'"'
+for i in 1 2 3 4; do
+  if [ "$i" -ge 3 ]; then root=$B/g2; else root=$B/g1; fi
+  cat > $B/n$i.toml <<EOF
+id = $i
+worker_addr = [$BADDRS]
+n = 2
+supernode = [[1, 2], [3, 4]]
+lean_project = "$root"
+lean_dag = "$B/toy.dlake"
+save_trace = "$B/n$i.dtrace"
+EOF
+done
+pids=()
+for i in 1 2 3 4; do
+  if [ "$i" -ge 3 ]; then root=$B/g2; else root=$B/g1; fi
+  ( cd "$root" && timeout 120 $BIN build $B/n$i.toml > $B/n$i.log 2>&1 ) &
+  pids+=($!)
+done
+rc=0
+for p in "${pids[@]}"; do wait $p || rc=1; done
+[ "$rc" -ne 0 ] || fail "a broken build with supernodes reported success"
+for i in 1 2 3 4; do
+  grep -qs 'Toy.C failed to compile' $B/n$i.log || {
+    tail -5 $B/n$i.log; fail "broken supernode n$i has no compiler feedback"
+  }
+  grep -qs 'Type mismatch' $B/n$i.log || {
+    tail -5 $B/n$i.log; fail "broken supernode n$i has no compiler output"
+  }
+  if grep -qs 'shared disk' $B/n$i.log || grep -qs 'disconnected before finishing' $B/n$i.log; then
+    tail -5 $B/n$i.log
+    fail "broken supernode n$i reported a transport/visibility error instead of the compile error"
+  fi
+done
+echo "supernode compile error: every peer prints the compiler output"
+
+# ---- a Ready notice that never becomes visible must not hide a compile error. The two
+# peers are declared one supernode but keep separate project directories, the worst case of a
+# shared-disk visibility delay. Peer 2 waits for A (built by peer 1) while peer 1 hits the
+# broken C: peer 2 must still print the compiler error, not time out waiting for A.
+D=$T/pending
+mkdir -p $D/n1 $D/n2
+cp -r $FIX/. $D/n1/; cp -r $FIX/. $D/n2/
+echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $D/n1/Toy/C.lean
+cp $D/n1/Toy/C.lean $D/n2/Toy/C.lean
+$BIN profile $D/n1 --no-cost --out $D/toy.dlake >/dev/null 2>&1 || fail "profile of the pending-ready project"
+DP=$((33500 + RANDOM % 500))
+for i in 1 2; do
+  cat > $D/n$i.toml <<EOF
+id = $i
+worker_addr = ["127.0.0.1:$DP", "127.0.0.1:$((DP + 1))"]
+n = 2
+supernode = [[1, 2]]
+lean_project = "$D/n$i"
+lean_dag = "$D/toy.dlake"
+save_trace = "$D/n$i.dtrace"
+EOF
+done
+( cd $D/n1 && timeout 120 $BIN build $D/n1.toml > $D/n1.log 2>&1 ) & p1=$!
+( cd $D/n2 && timeout 120 $BIN build $D/n2.toml > $D/n2.log 2>&1 ) & p2=$!
+rc=0
+wait $p1 || rc=1
+wait $p2 || rc=1
+[ "$rc" -ne 0 ] || fail "the pending-ready build reported success"
+for i in 1 2; do
+  grep -qs 'Toy.C failed to compile' $D/n$i.log || {
+    tail -5 $D/n$i.log; fail "pending-ready n$i has no compiler feedback"
+  }
+  grep -qs 'Type mismatch' $D/n$i.log || {
+    tail -5 $D/n$i.log; fail "pending-ready n$i has no compiler output"
+  }
+  if grep -qs 'shared disk' $D/n$i.log || grep -qs 'disconnected before finishing' $D/n$i.log; then
+    tail -5 $D/n$i.log
+    fail "pending-ready n$i reported a visibility/disconnect error instead of the compile error"
+  fi
+done
+echo "pending Ready: the companion still receives the compile error"
 echo "supernode_e2e: ok"

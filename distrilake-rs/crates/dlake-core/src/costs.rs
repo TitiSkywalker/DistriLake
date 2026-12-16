@@ -106,12 +106,57 @@ fn row(m: &str, c: &Compiled, u: u64, k: u64, start: f64, h: &str) -> String {
     .to_string()
 }
 
-/// A measurement stays valid only while this module's source and the compiler settings do:
-/// its own key, so a fix to one file costs that file, not the whole checkpoint.
-fn module_key(ws: &Workspace, m: &str) -> Option<String> {
-    let mut bytes = std::fs::read(ws.source(m)).ok()?;
-    bytes.extend_from_slice(ws.settings().as_bytes());
-    Some(crate::dag::fingerprint(&bytes))
+/// A measurement stays valid only while this module's source, the compiler settings and the
+/// whole import closure that is elaborated together with it do. The key of a module therefore
+/// contains the keys of its direct imports, recursively: changing a dependency invalidates
+/// the module even when its own source is untouched. A fix to one file costs that file and its
+/// dependents, not the whole checkpoint.
+fn module_keys(ws: &Workspace, dag: &Dag) -> Result<BTreeMap<String, String>> {
+    fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    let settings = ws.settings();
+    let mut missing: BTreeMap<&str, usize> = dag
+        .deps
+        .iter()
+        .map(|(m, d)| (m.as_str(), d.len()))
+        .collect();
+    let mut ready: VecDeque<&str> = missing
+        .iter()
+        .filter(|(_, n)| **n == 0)
+        .map(|(m, _)| *m)
+        .collect();
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(m) = ready.pop_front() {
+        let key = std::fs::read(ws.source(m)).ok().and_then(|source| {
+            let mut h = blake3::Hasher::new();
+            field(&mut h, b"source");
+            field(&mut h, &source);
+            field(&mut h, b"settings");
+            field(&mut h, settings.as_bytes());
+            for d in &dag.deps[m] {
+                let dep = keys.get(d)?;
+                field(&mut h, b"import");
+                field(&mut h, d.as_bytes());
+                field(&mut h, dep.as_bytes());
+            }
+            Some(h.finalize().to_hex().to_string())
+        });
+        if let Some(key) = key {
+            keys.insert(m.to_string(), key);
+        }
+        for kid in &dag.kids[m] {
+            let n = missing
+                .get_mut(kid.as_str())
+                .context("module without a missing-import counter")?;
+            *n -= 1;
+            if *n == 0 {
+                ready.push_back(kid);
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// Read rows from an events or resume file, ignoring a header and any truncated last line.
@@ -184,12 +229,12 @@ fn write_costs(out: &Path, costs: &BTreeMap<String, u64>) -> Result<()> {
 }
 
 /// Rows of an earlier run that can be reused for this one: the module is in `dag`, the row
-/// recorded a successful compile, and the row's per-module hash still matches the module's
-/// source and compiler settings. Rows written before per-module hashes existed (`h` absent)
-/// are reused only when `whole_project_matches` says the file names this same project (the
-/// resume journal does; an events file carries no project key).
+/// recorded a successful compile, and the row's per-module hash still matches the module, its
+/// compiler settings and its import closure. Rows written before per-module hashes existed
+/// (`h` absent) are reused only when `whole_project_matches` says the file names this same
+/// project (the resume journal does; an events file carries no project key).
 fn reusable_rows(
-    ws: &Workspace,
+    keys: &BTreeMap<String, String>,
     dag: &Dag,
     rows: &[serde_json::Value],
     whole_project_matches: bool,
@@ -211,7 +256,7 @@ fn reusable_rows(
             continue;
         }
         let fresh = match v["h"].as_str() {
-            Some(h) => module_key(ws, m).as_deref() == Some(h),
+            Some(h) => keys.get(m).is_some_and(|k| k == h),
             // A hash-less row cannot be checked against this module, so it is reusable only
             // when the file itself proves it belongs to this project.
             None => whole_project_matches && v["h"].is_null(),
@@ -260,6 +305,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         .map(|p| File::create(p).map(LineWriter::new))
         .transpose()?;
     let t0 = Instant::now();
+    let keys = module_keys(&ws, dag)?;
 
     // what an earlier, interrupted run already measured
     let mut resumed: BTreeMap<String, (u64, u64, f64)> = BTreeMap::new();
@@ -275,14 +321,14 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         let same_inputs = header_matches(path);
         if path.exists() && !same_inputs {
             eprintln!(
-                "costs: {} was written for other inputs; keeping the modules whose source and \
-                 settings still match",
+                "costs: {} was written for other inputs; keeping the modules whose source, \
+                 settings and import closure still match",
                 path.display()
             );
         }
         if path.exists() {
             let rows = read_rows(path)?;
-            for (m, v) in reusable_rows(&ws, dag, &rows, same_inputs, path) {
+            for (m, v) in reusable_rows(&keys, dag, &rows, same_inputs, path) {
                 resumed.insert(m, v);
             }
         }
@@ -290,7 +336,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
     if let Some(path) = &cfg.resume_from {
         let whole = header_matches(path);
         let rows = read_rows(path)?;
-        for (m, v) in reusable_rows(&ws, dag, &rows, whole, path) {
+        for (m, v) in reusable_rows(&keys, dag, &rows, whole, path) {
             resumed.entry(m).or_insert(v);
         }
     }
@@ -338,11 +384,12 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
                     json!({"dlake_resume": 1, "key": cfg.resume_key, "modules": total})
                 )?;
                 for (m, (u, k, seconds)) in &resumed {
-                    writeln!(
-                        w,
-                        "{}",
-                        json!({"m": m, "rc": 0, "seconds": seconds, "instr_u": u, "instr_k": k})
-                    )?;
+                    let mut record = json!({"m": m, "rc": 0, "seconds": seconds,
+                                            "instr_u": u, "instr_k": k});
+                    if let Some(h) = keys.get(m) {
+                        record["h"] = json!(h);
+                    }
+                    writeln!(w, "{}", record)?;
                 }
             }
             Some(w)
@@ -372,7 +419,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
         let (m, start, c) = rx.recv().context("compile thread lost")?;
         running -= 1;
         let (c, u, k) = c.with_context(|| format!("compiling {m}"))?;
-        let key = module_key(&ws, &m).unwrap_or_default();
+        let key = keys.get(&m).cloned().unwrap_or_default();
         let line = row(&m, &c, u, k, start, &key);
         if let Some(ev) = events.as_mut() {
             let _ = writeln!(ev, "{line}");
@@ -518,13 +565,36 @@ mod resume_tests {
     #[test]
     fn a_row_is_reused_only_while_its_module_is_unchanged() {
         let (_d, ws, dag) = workspace();
-        let rows = [row("P", 10, 5, module_key(&ws, "P"))];
-        let got = reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl"));
+        let keys = module_keys(&ws, &dag).unwrap();
+        let rows = [row("P", 10, 5, keys.get("P").cloned())];
+        let got = reusable_rows(&keys, &dag, &rows, false, Path::new("events.jsonl"));
         assert_eq!(got.get("P"), Some(&(10, 5, 0.5)));
         // the same row is stale once the module's source changes
         std::fs::write(ws.source("P"), "import P.A\n-- edited\n").unwrap();
-        let got = reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl"));
+        let keys = module_keys(&ws, &dag).unwrap();
+        let got = reusable_rows(&keys, &dag, &rows, false, Path::new("events.jsonl"));
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn a_row_is_stale_when_a_transitive_import_changes() {
+        let (_d, ws, dag) = workspace();
+        let keys = module_keys(&ws, &dag).unwrap();
+        let rows = [
+            row("P", 10, 5, keys.get("P").cloned()),
+            row("P.A", 4, 2, keys.get("P.A").cloned()),
+        ];
+        assert!(
+            reusable_rows(&keys, &dag, &rows, false, Path::new("events.jsonl")).contains_key("P")
+        );
+        // P's own source and settings do not change, but the module it compiles against does.
+        std::fs::write(ws.source("P.A"), "theorem a : True := trivial -- edited\n").unwrap();
+        let keys = module_keys(&ws, &dag).unwrap();
+        let got = reusable_rows(&keys, &dag, &rows, false, Path::new("events.jsonl"));
+        assert!(
+            got.is_empty(),
+            "both the changed module and its importer are stale"
+        );
     }
 
     #[test]
@@ -532,20 +602,22 @@ mod resume_tests {
         let (_d, ws, dag) = workspace();
         let rows = [row("P", 10, 5, None)];
         // an events file carries no project key, so a hash-less row proves nothing
-        assert!(reusable_rows(&ws, &dag, &rows, false, Path::new("events.jsonl")).is_empty());
+        let keys = module_keys(&ws, &dag).unwrap();
+        assert!(reusable_rows(&keys, &dag, &rows, false, Path::new("events.jsonl")).is_empty());
         // the resume journal's header matched this project
         let journal = Path::new("p.dlake.partial.jsonl");
-        assert!(reusable_rows(&ws, &dag, &rows, true, journal).contains_key("P"));
+        assert!(reusable_rows(&keys, &dag, &rows, true, journal).contains_key("P"));
     }
 
     #[test]
     fn rows_for_other_modules_or_failed_compiles_are_ignored() {
         let (_d, ws, dag) = workspace();
-        let foreign = [row("P.Z", 10, 5, module_key(&ws, "P"))];
-        assert!(reusable_rows(&ws, &dag, &foreign, true, Path::new("events.jsonl")).is_empty());
-        let mut failed = row("P", 10, 5, module_key(&ws, "P"));
+        let keys = module_keys(&ws, &dag).unwrap();
+        let foreign = [row("P.Z", 10, 5, keys.get("P").cloned())];
+        assert!(reusable_rows(&keys, &dag, &foreign, true, Path::new("events.jsonl")).is_empty());
+        let mut failed = row("P", 10, 5, keys.get("P").cloned());
         failed["rc"] = json!(1);
         let failed = [failed];
-        assert!(reusable_rows(&ws, &dag, &failed, true, Path::new("events.jsonl")).is_empty());
+        assert!(reusable_rows(&keys, &dag, &failed, true, Path::new("events.jsonl")).is_empty());
     }
 }

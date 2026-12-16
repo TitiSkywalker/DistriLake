@@ -21,6 +21,9 @@
 //! the last vote of v's round does. The worker still completes the round when that vote
 //! arrives, which closes its own open request for v; a bundle is only accepted from the winner
 //! of v (checked when the round is decided, if it arrives first).
+//! A supernode companion's Ready notice is polled without blocking the protocol loop until its
+//! olean is visible on the shared disk, so votes and compile-failure notices are still handled
+//! while it waits.
 //!
 //! Only peers 1..N presenting the same DAG, costs and token join the mesh (proto.rs hello).
 //! The doc assumes no worker fails; a silent worker blocks every round it hasn't answered.
@@ -37,7 +40,7 @@ use std::io::{LineWriter, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -97,6 +100,14 @@ pub enum PeerMsg {
 
 /// Active (open) requests one worker may hold: `q = 1`, independent of its `n` compile slots.
 const MAX_OPEN_REQUESTS: usize = 1;
+
+/// How long a supernode companion waits for an announced bundle to become visible on its
+/// shared disk. The wait does not block the protocol loop: votes, bundles and a compile
+/// failure continue to be handled while the file is polled. A peer that is alive but never
+/// installs the bundle is the only case this timeout bounds.
+const READY_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often the event loop wakes to look for a notified bundle on the shared disk.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// May this worker open another active request? It needs a free compile slot and no active
 /// request of its own; its `n` slots still bound running jobs plus open requests.
@@ -197,6 +208,12 @@ struct Round {
     votes: BTreeMap<usize, Option<u64>>, // worker -> Some(workload) = request, None = give-up
 }
 
+/// A supernode notification whose bundle has not become visible on the shared disk yet.
+struct PendingReady {
+    from: usize,
+    deadline: Instant,
+}
+
 pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let n_peers = cfg.peers.len();
     let me = cfg.node;
@@ -292,6 +309,8 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     let mut decided: BTreeMap<String, usize> = BTreeMap::new(); // module -> builder
                                                                 // b(v) that arrived before this worker decided v's round: v -> sender, checked on decision
     let mut early: BTreeMap<String, usize> = BTreeMap::new();
+    // Ready notices whose bundle is not visible on the shared disk yet: module -> sender/deadline
+    let mut pending_ready: BTreeMap<String, PendingReady> = BTreeMap::new();
     let mut complete: BTreeSet<usize> = BTreeSet::new(); // peers that hold every module
     let mut failure_seen: BTreeSet<usize> = BTreeSet::new(); // peers that know the build failed
     let mut announced = false;
@@ -311,6 +330,20 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
     }
 
     loop {
+        // 0. finish every notified bundle that is visible on the shared disk now
+        let visible: Vec<(String, usize)> = pending_ready
+            .iter()
+            .filter(|(m, _)| ws.has_module(m))
+            .map(|(m, p)| (m.clone(), p.from))
+            .collect();
+        for (m, from) in visible {
+            pending_ready.remove(&m);
+            log(json!({"ev": "ready", "m": m, "from": from}));
+            trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": 0,
+                               "shared": true}));
+            queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
+        }
+
         // 1. start a round for my next ready module if I have a free place and no active request
         let mut deferred = VecDeque::new();
         while may_open_request(open.len(), running.len(), cfg.n) {
@@ -379,7 +412,28 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         }
 
         // 3. next event
-        match rx.recv().context("all peers disconnected")? {
+        let msg = if pending_ready.is_empty() {
+            rx.recv().context("all peers disconnected")?
+        } else {
+            match rx.recv_timeout(READY_POLL_INTERVAL) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some((m, p)) = pending_ready.iter().min_by_key(|(_, p)| p.deadline) {
+                        if Instant::now() >= p.deadline {
+                            bail!(
+                                "peer {} announced {m} on the shared disk, but it is still not \
+                                 visible after {} s",
+                                p.from,
+                                READY_VISIBILITY_TIMEOUT.as_secs()
+                            );
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("all peers disconnected"),
+            }
+        };
+        match msg {
             Msg::Vote {
                 from,
                 m,
@@ -545,17 +599,18 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                         early.insert(m.clone(), from);
                     }
                 }
-                let t0 = std::time::Instant::now();
-                while !ws.has_module(&m) {
-                    if t0.elapsed() > std::time::Duration::from_secs(10) {
-                        bail!("peer {from} announced {m} on the shared disk, but it is missing");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                if pending_ready
+                    .insert(
+                        m.clone(),
+                        PendingReady {
+                            from,
+                            deadline: Instant::now() + READY_VISIBILITY_TIMEOUT,
+                        },
+                    )
+                    .is_some()
+                {
+                    bail!("peer {from} announced {m} while an earlier notice was still pending");
                 }
-                log(json!({"ev": "ready", "m": m, "from": from}));
-                trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": 0,
-                                   "shared": true}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
             }
             Msg::Complete { from } => {
                 complete.insert(from);
