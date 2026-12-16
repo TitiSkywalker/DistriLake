@@ -86,4 +86,31 @@ all build $D/n1 || fail "p2p build with --no-cost"
 grep -q "no-cost" $D/n1.build.log || fail "p2p did not warn about missing costs"
 echo "--no-cost: warned and still built"
 
+# ---- a broken project: every peer prints the compiler output and exits non-zero
+E=$T/broken; PE=$((31000 + RANDOM % 500))
+mkdir -p $E
+cp -r $FIX $E/n1; cp -r $FIX $E/n2
+echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $E/n1/Toy/C.lean
+cp $E/n1/Toy/C.lean $E/n2/Toy/C.lean
+( cd $E/n1 && $BIN profile . --no-cost --out $E/toy.dlake ) || fail "profile of a broken project"
+for i in 1 2; do
+cat > $E/n$i/cfg.toml <<EOF
+id = $i
+worker_addr = ["127.0.0.1:$PE", "127.0.0.1:$((PE + 1))"]
+n = 2
+lean_project = "$E/n$i"
+lean_dag = "$E/toy.dlake"
+EOF
+done
+if all build $E/n1 $E/n2; then fail "a broken project build reported success"; fi
+for i in 1 2; do
+  log=$E/n$i.build.log
+  grep -qs 'Toy.C failed to compile' $log || { tail -5 $log; fail "n$i has no compile feedback"; }
+  grep -qs 'Type mismatch' $log || { tail -5 $log; fail "n$i has no compiler output"; }
+  if grep -qs 'disconnected before finishing' $log; then
+    tail -5 $log; fail "n$i saw a disconnect instead of the compiler feedback"
+  fi
+done
+echo "broken project: every peer prints the module and compiler output, exits non-zero"
+
 echo "dlake_e2e: ok"

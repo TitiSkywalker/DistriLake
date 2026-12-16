@@ -7,7 +7,7 @@
 //! same w(v)); `token` is the optional shared secret (--token / DISTRILAKE_TOKEN). The token is
 //! sent in clear: it keeps stray or misconfigured processes out, it is not encryption.
 //!
-//! P2P, peer <-> peer: see p2p.rs (vote, bundle, ready, complete).
+//! P2P, peer <-> peer: see p2p.rs (vote, bundle, ready, failed, failure_seen, complete).
 //!
 //! A bundle is a sequence of [u32 name length][name][u64 data length][data] entries. Names are
 //! paths relative to the build directory (e.g. "lib/lean/A/B.olean", "ir/A/B.c"), so every
@@ -19,7 +19,7 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
-/// Largest header frame accepted (a `done` header carries the compile log).
+/// Largest header frame accepted (a `failed` header carries the module's compiler output).
 pub const MAX_HEADER: u64 = 64 << 20;
 /// Largest bundle frame accepted.
 pub const MAX_BUNDLE: u64 = 4 << 30;

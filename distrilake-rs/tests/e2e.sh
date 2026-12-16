@@ -68,7 +68,8 @@ spread() {   # spread label -> at least 2 distinct builders
 }
 ok_or_die peers w4 4 3; same_outputs w4 1 4; check $T/w4 $NMODS 3; spread w4
 
-# a module that fails to compile stops the build with an error
+# a module that fails to compile stops every peer, and every peer reports the module and its
+# full compiler output instead of a peer-disconnect error
 mkdir -p $T/broken; cp -r $FIX $T/broken/fixture
 echo 'theorem bad : (1 : Nat) = 2 := rfl' >> $T/broken/fixture/Toy/C.lean
 FIXTURE=$T/broken/fixture
@@ -76,10 +77,19 @@ MODS=$(cd $FIXTURE && find Toy Toy.lean -name '*.lean' | sed 's/\.lean$//; s#/#.
 NMODS=$(echo "$MODS" | wc -l)
 DAG=$T/dag.json; COSTS=$T/costs.json
 if peers bad 2 2; then echo "broken build reported success"; exit 1; fi
-if ! grep -qs 'Toy.C failed' $T/bad/n*.err; then
-  tail -3 $T/bad/n*.err; echo "failure not reported"; exit 1
-fi
-echo "failing module: build stops with an error naming Toy.C"
+for i in 1 2; do
+  f=$T/bad/n$i.err
+  if ! grep -qs 'Toy.C failed to compile' $f; then
+    tail -5 $f; echo "n$i has no compile feedback"; exit 1
+  fi
+  if ! grep -qs 'Type mismatch' $f; then
+    tail -5 $f; echo "n$i has no compiler output"; exit 1
+  fi
+  if grep -qs 'disconnected before finishing' $f; then
+    tail -5 $f; echo "n$i saw a disconnect instead of the compiler feedback"; exit 1
+  fi
+done
+echo "failing module: every peer prints the module and the compiler output"
 
 # inputs: the DAG is required, and a peer with a different DAG or token is refused while a
 # correct peer can still join the listener

@@ -27,6 +27,9 @@
 //! With q = 1 a round cannot be all give-ups: whoever starts it has requested v, so the
 //! all-give-up branch in `try_decide` is only defensive. A worker exits once it holds every
 //! module and has announced that to every peer, and every peer has announced the same.
+//! A module Lean rejects makes its builder broadcast the module and compiler output; every peer
+//! prints it and exchanges a "failure seen" notice with all peers, exiting with the same error
+//! only after every peer has seen it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -80,6 +83,15 @@ pub enum PeerMsg {
     Ready {
         m: String,
     },
+    /// A module failed to compile: every peer stops, prints the compiler output and exits.
+    Failed {
+        m: String,
+        rc: i32,
+        log: String,
+    },
+    /// Sent to every peer once a peer knows the build failed, so that nobody exits before
+    /// every other peer has the compiler feedback.
+    FailureSeen,
     Complete,
 }
 
@@ -90,6 +102,55 @@ const MAX_OPEN_REQUESTS: usize = 1;
 /// request of its own; its `n` slots still bound running jobs plus open requests.
 fn may_open_request(open: usize, running: usize, n: usize) -> bool {
     open < MAX_OPEN_REQUESTS && open + running < n
+}
+
+/// Tell every connected peer about the stop; a peer that has already gone must not keep the
+/// others from hearing it.
+fn notify_every_peer<T: Serialize>(out: &mut BTreeMap<usize, Sender>, msg: &T) {
+    for s in out.values_mut() {
+        let _ = s.send(msg, None);
+    }
+}
+
+/// Stop the whole cluster after a compile failure. The peer that ran the failing compile also
+/// announces the module and its compiler output; every peer then announces that it has seen the
+/// failure and waits until all peers have. No peer leaves before the others know, so no peer is
+/// left with only a "peer disconnected" report instead of the compiler feedback. Returns the
+/// error every peer exits with.
+fn stop_on_failure(
+    out: &mut BTreeMap<usize, Sender>,
+    rx: &mpsc::Receiver<Msg>,
+    me: usize,
+    n_peers: usize,
+    failure: (String, i32, String),
+    mut seen: BTreeSet<usize>,
+    announce: bool,
+) -> anyhow::Error {
+    let (m, rc, log) = failure;
+    if announce {
+        notify_every_peer(
+            out,
+            &PeerMsg::Failed {
+                m: m.clone(),
+                rc,
+                log: log.clone(),
+            },
+        );
+    }
+    seen.insert(me);
+    notify_every_peer(out, &PeerMsg::FailureSeen);
+    while seen.len() < n_peers {
+        match rx.recv() {
+            Ok(Msg::FailureSeen { from }) => {
+                seen.insert(from);
+            }
+            // A peer that is already gone cannot answer; everyone still running has the
+            // feedback (or is about to enter this same loop), so stop waiting.
+            Ok(Msg::Closed { .. }) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    anyhow!("{m} failed to compile (rc {rc}):\n{log}")
 }
 
 enum Msg {
@@ -109,6 +170,15 @@ enum Msg {
     Ready {
         from: usize,
         m: String,
+    },
+    Failed {
+        from: usize,
+        m: String,
+        rc: i32,
+        log: String,
+    },
+    FailureSeen {
+        from: usize,
     },
     Complete {
         from: usize,
@@ -223,6 +293,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                                                                 // b(v) that arrived before this worker decided v's round: v -> sender, checked on decision
     let mut early: BTreeMap<String, usize> = BTreeMap::new();
     let mut complete: BTreeSet<usize> = BTreeSet::new(); // peers that hold every module
+    let mut failure_seen: BTreeSet<usize> = BTreeSet::new(); // peers that know the build failed
     let mut announced = false;
     let total = dag.modules.len();
 
@@ -389,6 +460,26 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 )?;
             }
             Msg::Built(m, c) => {
+                if c.rc != 0 {
+                    running.remove(&m);
+                    let log_text = String::from_utf8_lossy(&c.log).into_owned();
+                    trace.write(
+                        json!({"ev": "built", "m": m, "rc": c.rc, "seconds": c.seconds,
+                               "bytes": 0}),
+                    );
+                    log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": 0,
+                               "seconds": c.seconds}));
+                    log(json!({"ev": "failed", "m": m, "rc": c.rc}));
+                    return Err(stop_on_failure(
+                        &mut out,
+                        &rx,
+                        me,
+                        n_peers,
+                        (m, c.rc, log_text),
+                        std::mem::take(&mut failure_seen),
+                        true,
+                    ));
+                }
                 let b = bundle(&ws.build, &c.files)?;
                 trace.write(
                     json!({"ev": "built", "m": m, "rc": c.rc, "seconds": c.seconds,
@@ -396,13 +487,6 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 );
                 log(json!({"ev": "built", "m": m, "rc": c.rc, "bytes": b.len(),
                            "seconds": c.seconds}));
-                if c.rc != 0 {
-                    bail!(
-                        "{m} failed to compile (rc {}):\n{}",
-                        c.rc,
-                        String::from_utf8_lossy(&c.log)
-                    );
-                }
                 running.remove(&m);
                 // one bundle per other supernode, and a notice to every companion that shares
                 // a disk with the builder or with that supernode's representative
@@ -475,6 +559,30 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             }
             Msg::Complete { from } => {
                 complete.insert(from);
+            }
+            Msg::Failed {
+                from,
+                m,
+                rc,
+                log: log_text,
+            } => {
+                if !dag.deps.contains_key(&m) {
+                    bail!("peer {from} reported {m:?} failed to compile, but it is not in the DAG");
+                }
+                log(json!({"ev": "failed", "m": m, "from": from, "rc": rc}));
+                trace.write(json!({"ev": "failed", "m": m, "from": from, "rc": rc}));
+                return Err(stop_on_failure(
+                    &mut out,
+                    &rx,
+                    me,
+                    n_peers,
+                    (m, rc, log_text),
+                    std::mem::take(&mut failure_seen),
+                    false,
+                ));
+            }
+            Msg::FailureSeen { from } => {
+                failure_seen.insert(from);
             }
             Msg::Closed { from, err } => {
                 if !complete.contains(&from) {
@@ -579,6 +687,8 @@ fn reader(from: usize, mut r: Reader, tx: mpsc::Sender<Msg>) {
                     b: read_bundle(&mut r)?,
                 })?,
                 PeerMsg::Ready { m } => tx.send(Msg::Ready { from, m })?,
+                PeerMsg::Failed { m, rc, log } => tx.send(Msg::Failed { from, m, rc, log })?,
+                PeerMsg::FailureSeen => tx.send(Msg::FailureSeen { from })?,
                 PeerMsg::Complete => {
                     tx.send(Msg::Complete { from })?;
                 }
@@ -623,6 +733,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(PeerMsg::Ready { m: "A".into() }).unwrap(),
             json!({"op": "ready", "m": "A"})
+        );
+        assert_eq!(
+            serde_json::to_value(PeerMsg::Failed {
+                m: "A".into(),
+                rc: 1,
+                log: "boom".into()
+            })
+            .unwrap(),
+            json!({"op": "failed", "m": "A", "rc": 1, "log": "boom"})
+        );
+        assert_eq!(
+            serde_json::to_value(PeerMsg::FailureSeen).unwrap(),
+            json!({"op": "failure_seen"})
         );
         assert_eq!(
             serde_json::to_value(PeerMsg::Complete).unwrap(),

@@ -64,7 +64,9 @@ distrilake build config.toml
 
 When the build finishes, every peer has a fully built project locally. Peers exchange their trace records and each writes the merged trace to save_trace, so every peer ends up with the full timeline.
 
-Builds are fail-fast: if a peer disconnects, the build aborts and reports the error; no partial trace is written. There is no crash recovery or rejoin.
+A Lean compile error is a build result, not a connection failure: the peer that compiled the failing module broadcasts the module name and its full compiler output, every peer prints the same `failed to compile` message with that output, and every peer then stops with a non-zero status. Once a peer learns of a failure it starts no further work. No peer stops before the others have the feedback, so no peer reports only a disconnect. As with any failed build, no merged trace is written.
+
+Other failures are fail-fast: if a peer disconnects, the build aborts and reports the error. There is no crash recovery or rejoin.
 
 ## Kubernetes
 

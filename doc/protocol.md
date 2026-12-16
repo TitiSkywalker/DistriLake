@@ -22,6 +22,10 @@ At startup every peer reports workload $\sum w(v) = 0$, so ties go by index and 
 
 The build ends when every peer holds every bundle. Each peer announces completion to all others once it has all bundles, and stops after receiving the same announcement from every other peer.
 
+## Compile errors
+
+A module that Lean rejects is a build failure, not a peer failure. The peer that compiled it broadcasts the module name and the full compiler output to every other peer. Once a peer learns of a failure it starts no further work, announces that it has seen the failure to every peer, and waits until every peer has announced the same; only then does each peer exit with a non-zero status. The barrier keeps a peer from exiting (and closing its connections) while another peer still needs the feedback, so every peer prints the same module and compiler output instead of a disconnect.
+
 ## Measurements
 
 In the Kubernetes run on NavierStokesAndEuler, $N = 16$ peers with $n = 4$ slots each completed the build in 565 s. Against an estimated serial build of 9,886 s, this is a 17.5× speedup. The [README](../README.md) reports the full results and timeline.
