@@ -240,15 +240,37 @@ impl Workspace {
 
     /// The paths that make up a module's bundle, the main olean last. Whether a path exists is
     /// left to the caller: sidecars exist only for module-system files.
+    ///
+    /// The `.hash` files are Lake's cached artifact hashes. Lake trusts them by default, so a
+    /// bundle must carry them just like the artifacts themselves: leaving a stale hash from an
+    /// older build beside a newly installed `.olean` makes Lake recompute a different input
+    /// trace and rebuild dependencies that are already current. The `.olean` itself is installed
+    /// last so it remains the completion marker for the whole bundle.
     fn bundle_paths(&self, module: &str) -> Vec<PathBuf> {
         let rel = Self::rel(module);
+        let with_hash = |p: PathBuf| {
+            let mut name = p.into_os_string();
+            name.push(".hash");
+            PathBuf::from(name)
+        };
+        let server = self.build.join(format!("lib/lean/{rel}.olean.server"));
+        let private = self.build.join(format!("lib/lean/{rel}.olean.private"));
+        let ilean = self.build.join(format!("lib/lean/{rel}.ilean"));
+        let c = self.build.join(format!("ir/{rel}.c"));
+        let trace = self.build.join(format!("lib/lean/{rel}.trace"));
+        let olean = self.build.join(format!("lib/lean/{rel}.olean"));
         vec![
-            self.build.join(format!("lib/lean/{rel}.olean.server")),
-            self.build.join(format!("lib/lean/{rel}.olean.private")),
-            self.build.join(format!("lib/lean/{rel}.ilean")),
-            self.build.join(format!("ir/{rel}.c")),
-            self.build.join(format!("lib/lean/{rel}.trace")),
-            self.build.join(format!("lib/lean/{rel}.olean")),
+            server.clone(),
+            with_hash(server),
+            private.clone(),
+            with_hash(private),
+            ilean.clone(),
+            with_hash(ilean),
+            c.clone(),
+            with_hash(c),
+            trace,
+            with_hash(olean.clone()),
+            olean,
         ]
     }
 
@@ -304,6 +326,24 @@ impl Workspace {
     /// Remove every file of the module's bundle so it is compiled or fetched again.
     pub fn remove_module_bundle(&self, module: &str) -> Result<()> {
         for p in self.bundle_paths(module) {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove only Lake's cached artifact hashes of the module, keeping its outputs. Used when an
+    /// old cache record did not carry these hashes: deleting them makes Lake recompute them from
+    /// the actual artifacts instead of trusting a hash left beside a replaced output.
+    pub fn remove_module_hashes(&self, module: &str) -> Result<()> {
+        for p in self
+            .bundle_paths(module)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "hash"))
+        {
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -968,7 +1008,12 @@ mod compile_tests {
              printf private > .lake/build/lib/lean/P.olean.private\n\
              printf ilean > .lake/build/lib/lean/P.ilean\n\
              printf c > .lake/build/ir/P.c\n\
-             printf trace > .lake/build/lib/lean/P.trace\n",
+             printf trace > .lake/build/lib/lean/P.trace\n\
+             printf hash > .lake/build/lib/lean/P.olean.hash\n\
+             printf hash > .lake/build/lib/lean/P.olean.server.hash\n\
+             printf hash > .lake/build/lib/lean/P.olean.private.hash\n\
+             printf hash > .lake/build/lib/lean/P.ilean.hash\n\
+             printf hash > .lake/build/ir/P.c.hash\n",
         )
         .unwrap();
         std::fs::set_permissions(&lake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -990,13 +1035,55 @@ mod compile_tests {
             files,
             [
                 "lib/lean/P.olean.server",
+                "lib/lean/P.olean.server.hash",
                 "lib/lean/P.olean.private",
+                "lib/lean/P.olean.private.hash",
                 "lib/lean/P.ilean",
+                "lib/lean/P.ilean.hash",
                 "ir/P.c",
+                "ir/P.c.hash",
                 "lib/lean/P.trace",
+                "lib/lean/P.olean.hash",
                 "lib/lean/P.olean",
             ]
         );
+    }
+
+    #[test]
+    fn removing_a_bundle_also_removes_its_cached_hashes() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("P")).unwrap();
+        std::fs::write(
+            d.path().join("lakefile.toml"),
+            "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("P.lean"), "module\n").unwrap();
+        let lean = d.path().join("lean");
+        let lake = d.path().join("lake");
+        std::fs::write(
+            &lake,
+            "#!/bin/sh\n\
+             mkdir -p .lake/build/lib/lean .lake/build/ir\n\
+             printf olean > .lake/build/lib/lean/P.olean\n\
+             printf ilean > .lake/build/lib/lean/P.ilean\n\
+             printf c > .lake/build/ir/P.c\n\
+             printf trace > .lake/build/lib/lean/P.trace\n\
+             printf hash > .lake/build/lib/lean/P.olean.hash\n\
+             printf hash > .lake/build/lib/lean/P.ilean.hash\n\
+             printf hash > .lake/build/ir/P.c.hash\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ws = Workspace::open(d.path(), &lean).unwrap();
+        ws.compile("P").unwrap();
+        assert!(ws.has_module("P"));
+        assert!(ws.build.join("lib/lean/P.olean.hash").is_file());
+        ws.remove_module_bundle("P").unwrap();
+        assert!(!ws.has_module("P"));
+        assert!(!ws.build.join("lib/lean/P.olean.hash").is_file());
+        assert!(!ws.build.join("lib/lean/P.ilean.hash").is_file());
+        assert!(!ws.build.join("ir/P.c.hash").is_file());
     }
 }
 

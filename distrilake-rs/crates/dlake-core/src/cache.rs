@@ -144,7 +144,21 @@ pub fn prepare(ws: &Workspace, old: &Dlake, lean: Option<&Path>) -> Result<Prepa
         }
     }
     for m in &prepared.dag.modules {
-        if !prepared.valid.contains(m) {
+        if prepared.valid.contains(m) {
+            // Old `.dlake` files (and caches adopted before DistriLake carried `.hash` sidecars)
+            // do not list those hashes. Lake trusts them if they are left on disk, and a hash
+            // left beside an artifact that was replaced by an earlier run is stale. Drop them
+            // once so Lake recomputes the hashes from the actual artifacts.
+            let hashes_recorded = old.bundles.get(m).is_some_and(|e| {
+                e.files
+                    .iter()
+                    .any(|f| Path::new(f).extension().is_some_and(|x| x == "hash"))
+            });
+            if !hashes_recorded {
+                ws.remove_module_hashes(m)
+                    .with_context(|| format!("removing stale hash sidecars of {m}"))?;
+            }
+        } else {
             ws.remove_module_bundle(m)
                 .with_context(|| format!("removing the stale bundle of {m}"))?;
         }
@@ -318,6 +332,55 @@ mod tests {
         assert_eq!(prepared.valid, planned.valid);
         assert!(!ws.has_module("P.A"));
         assert!(!ws.has_module("P"));
+    }
+
+    #[test]
+    fn an_old_cache_drops_hash_sidecars_it_did_not_record() {
+        let (_d, ws, _dag, old) = prepared_project();
+        for m in ["P", "P.A", "P.C"] {
+            let rel = m.replace('.', "/");
+            for f in [
+                format!("lib/lean/{rel}.olean.hash"),
+                format!("lib/lean/{rel}.ilean.hash"),
+                format!("ir/{rel}.c.hash"),
+            ] {
+                std::fs::write(ws.build.join(f), b"stale").unwrap();
+            }
+        }
+        let p = prepare(&ws, &old, None).unwrap();
+        assert_eq!(p.valid.len(), 3);
+        assert!(
+            ws.has_module("P.A"),
+            "outputs stay; only the hashes are dropped"
+        );
+        assert!(!ws.build.join("lib/lean/P/A.olean.hash").is_file());
+        assert!(!ws.build.join("lib/lean/P/A.ilean.hash").is_file());
+        assert!(!ws.build.join("ir/P/A.c.hash").is_file());
+    }
+
+    #[test]
+    fn a_cache_that_records_hash_sidecars_keeps_them() {
+        let (_d, ws, dag, _old) = prepared_project();
+        for m in &dag.modules {
+            let rel = m.replace('.', "/");
+            for f in [
+                format!("lib/lean/{rel}.olean.hash"),
+                format!("lib/lean/{rel}.ilean.hash"),
+                format!("ir/{rel}.c.hash"),
+            ] {
+                std::fs::write(ws.build.join(f), b"hash").unwrap();
+            }
+        }
+        let old = old_dlake(&ws, &dag, fingerprint(&ws), costs());
+        assert!(old.bundles["P.A"]
+            .files
+            .iter()
+            .any(|f| f.ends_with(".olean.hash")));
+        let p = prepare(&ws, &old, None).unwrap();
+        assert_eq!(p.valid.len(), 3);
+        assert!(ws.build.join("lib/lean/P/A.olean.hash").is_file());
+        assert!(ws.build.join("lib/lean/P/A.ilean.hash").is_file());
+        assert!(ws.build.join("ir/P/A.c.hash").is_file());
     }
 
     #[test]

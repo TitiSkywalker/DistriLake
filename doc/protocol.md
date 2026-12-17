@@ -4,7 +4,7 @@ DistriLake compiles a Lean project across $N$ peers with no manager. Each peer h
 
 ## Model
 
-A Lean project is modeled as a DAG $G = (V, E)$. Each node $v \in V$ is a Lean module, and an edge $(u, v) \in E$ means that $v$ imports $u$. Let $w(v)$ be the total instructions needed to compile module $v$ end to end (one Lean process, all threads). Compiling $v$ produces the .olean* files, the `.ilean`, the generated `.c`, and the `.trace` that together form bundle $b(v)$; let $s(v)$ be its size.
+A Lean project is modeled as a DAG $G = (V, E)$. Each node $v \in V$ is a Lean module, and an edge $(u, v) \in E$ means that $v$ imports $u$. Let $w(v)$ be the total instructions needed to compile module $v$ end to end (one Lean process, all threads). Compiling $v$ produces the .olean* files, the `.ilean`, the generated `.c`, the `.trace`, and the `.hash` sidecars Lake caches beside the artifacts, which together form bundle $b(v)$; let $s(v)$ be its size.
 
 Lean compiles module $v$ from its import closure: a peer must hold $b(u)$ for every module $u$ that $v$ imports, directly or transitively. DistriLake therefore splits work among peers, collects the bundles, and syncs them. The DAG is parsed from each module's import header, and a full build or profile supplies $w(v)$ and $s(v)$.
 
@@ -50,7 +50,9 @@ only when its recorded hash matches the current hash, the record lists the bundl
 files (the main `.olean`, `.ilean`, `.c` and `.trace`), every listed file is present, and all
 of its project imports are held too. A changed source, compile setting, dependency or missing
 file therefore makes that module and every module that depends on it a cache miss. `build`
-deletes the stale bundle files of those misses before the protocol starts.
+deletes the stale bundle files of those misses before the protocol starts. Lake's cached
+`.hash` files are replaced with the artifacts; a hash left beside a newer artifact would make
+Lake disagree with DistriLake about which modules are current.
 
 The protocol starts from the resulting set as already-held modules. Cached modules are never
 requested, voted on, compiled or transferred; missing modules go through the scheduling

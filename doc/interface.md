@@ -19,8 +19,10 @@ The command writes a .dlake file with this structure:
  "modules": {"A": ["A.B"], "A.B": []},       # the DAG: module -> direct imports
  "costs":   {"A": 123456, "A.B": 78901},     # w(v), instructions
  "bundles": {                                # optional: modules cached by the last build
-   "A": {"hash": "<blake3 hex>", "files": ["lib/lean/A.olean", "lib/lean/A.olean.server",
-                                          "lib/lean/A.ilean", "ir/A.c", "lib/lean/A.trace"]}}}
+   "A": {"hash": "<blake3 hex>", "files": ["lib/lean/A.olean", "lib/lean/A.olean.hash",
+                                          "lib/lean/A.olean.server", "lib/lean/A.olean.server.hash",
+                                          "lib/lean/A.ilean", "lib/lean/A.ilean.hash", "ir/A.c",
+                                          "ir/A.c.hash", "lib/lean/A.trace"]}}}
 ```
 
 If measuring module costs is too expensive, pass --no-cost to store only the DAG. All costs $w(v)$ then default to 1, and peers warn at startup that weighted scheduling has no cost information.
@@ -104,9 +106,17 @@ A successful `distrilake build` records a bundle for every module in the `.dlake
 entry holds the hash of the module's inputs and the paths, relative to `.lake/build`, of the
 files that form the module's bundle: the main `.olean`, the `.olean.server` and
 `.olean.private` sidecars when Lean produces them, the `.ilean`, the generated `.c`, and the
-`.trace` Lake wrote. Every record must include the main `.olean`, `.ilean`, `.c` and `.trace`;
-the sidecars are optional. Because the bundle includes Lake's `.trace`, a later `lake build` or
-`lake comparator` in that project sees the cached module as up to date.
+`.trace` Lake wrote, plus the `.hash` files Lake caches beside its artifacts. Every record must
+include the main `.olean`, `.ilean`, `.c` and `.trace`; the sidecars and `.hash` files are
+optional. Because the bundle includes Lake's `.trace`, a later `lake build` or `lake comparator`
+in that project sees the cached module as up to date.
+
+Lake trusts a `.hash` file when it recomputes a module's input trace, so a stale hash beside a
+replaced `.olean` makes Lake rebuild dependencies that are already current. DistriLake therefore
+transfers the `.hash` files with the module and removes a module's `.hash` files whenever it
+deletes or replaces that module's outputs. A cache record written before hashes were tracked is
+still accepted; on the next `build`, its existing `.hash` files are removed once so Lake
+recomputes them from the artifacts.
 
 The input hash covers the module's source, its compile settings (library Lean options,
 `moreLeanArgs`, the selected Lean/toolchain, lakefile and manifest), the dependency packages'

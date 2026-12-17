@@ -595,6 +595,11 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                         early.insert(m.clone(), from); // checked when the round is decided
                     }
                 }
+                // Remove every old artifact and cached hash of this module before installing the
+                // new bundle: a stale `.hash` beside a replaced `.olean` makes Lake believe the
+                // input changes and rebuild dependencies that are already current.
+                ws.remove_module_bundle(&m)
+                    .with_context(|| format!("removing the old bundle of {m} before installing"))?;
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
                 trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": b.len()}));

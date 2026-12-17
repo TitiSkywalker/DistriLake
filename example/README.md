@@ -199,10 +199,10 @@ For the 60,475-module project the simulator predicted 46.65 busy cores of 64 at 
 A successful `distrilake build` records, in the `.dlake`, each module's input hash and the files
 that form its bundle under `.lake/build`: the main `.olean` and its `.olean.server` /
 `.olean.private` sidecars when Lean produced them, the `.ilean`, the generated `.c`, and the
-`.trace` Lake wrote. The `run.yaml` Job uses `<DATA_DIR>/project.dlake` as its `lean_dag`, so
-after a successful run that file on the PVC already contains the current cache entries.
-The project's `.lake/build` stays in each peer's scratch; the data image above deliberately
-excludes it.
+`.trace` Lake wrote, as well as the `.hash` files Lake caches next to those artifacts. The
+`run.yaml` Job uses `<DATA_DIR>/project.dlake` as its `lean_dag`, so after a successful run that
+file on the PVC already contains the current cache entries. The project's `.lake/build` stays in
+each peer's scratch; the data image above deliberately excludes it.
 
 A module is reusable only when its input hash (source, compile settings, toolchain, lakefile,
 manifest, dependency packages and recursive project imports) still matches, its recorded
@@ -222,11 +222,11 @@ tar -C /scratch/project/.lake/build -xf <cache-snapshot>.tar
 ```
 
 The snapshot needs the project's module bundles (the main `.olean`, the optional
-`.olean.server`/`.olean.private` sidecars, `.ilean`, `.c` and `.trace`); dependency packages
-still come from `packages.tar` with their own Lake build records. Use the snapshot and
-`.dlake` from the same successful run, and give every peer the same files. The snapshot can be
-produced from the bundle files listed in the refreshed `.dlake`; no `.setup.json` or other
-intermediate files are needed.
+`.olean.server`/`.olean.private` sidecars, `.ilean`, `.c`, `.trace`, and the `.hash` files Lake
+caches beside those artifacts); dependency packages still come from `packages.tar` with their
+own Lake build records. Use the snapshot and `.dlake` from the same successful run, and give
+every peer the same files. The snapshot can be produced from the bundle files listed in the
+refreshed `.dlake`; no `.setup.json` or other intermediate files are needed.
 
 The shipped Job writes the refreshed `.dlake` to the PVC but does not save the project's
 `.lake/build` snapshot. Add a save step to the peer container (or build the snapshot from a
