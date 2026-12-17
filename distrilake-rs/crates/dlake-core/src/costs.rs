@@ -343,6 +343,9 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
 
     // a module counts as done only if its build output is still there
     let mut have: BTreeSet<String> = BTreeSet::new();
+    // Every resumed module whose olean is still there is present on disk; `have` starts with
+    // the same set and only grows when imports close, as in the P2P protocol.
+    let mut present: BTreeSet<String> = BTreeSet::new();
     let mut costs: BTreeMap<String, u64> = BTreeMap::new();
     for (m, (u, k, _)) in &resumed {
         let olean = ws
@@ -350,6 +353,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
             .join(format!("lib/lean/{}.olean", m.replace('.', "/")));
         if olean.is_file() {
             have.insert(m.clone());
+            present.insert(m.clone());
             costs.insert(m.clone(), u + k);
         }
     }
@@ -442,7 +446,7 @@ pub fn run(ws: Workspace, dag: &Dag, cfg: Config) -> Result<BTreeMap<String, u64
             next_line = done + 500;
             progress_line(&progress, done, total);
         }
-        ready.extend(arrived(&m, dag, &mut have, &mut missing)?);
+        ready.extend(arrived(&m, dag, &mut present, &mut have, &mut missing)?);
     }
     progress.finish();
     ensure!(

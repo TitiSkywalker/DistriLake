@@ -2,8 +2,11 @@
 //! this protocol is in this file.
 //!
 //! N workers, indices 1..N, fully connected (worker i dials every j < i). Each worker:
-//! * tracks the bundles it holds; v is ready once it holds b(u) for every import u of v;
-//!   ready modules wait in a local FIFO;
+//! * tracks the bundles it holds; v is ready once it holds b(u) for every import u of v. A
+//!   bundle can overtake the bundles of its own imports: it is then present but not held until
+//!   they arrive, so a peer never starts a compile whose transitive imports are absent and
+//!   makes Lake rebuild dependencies another peer is still building. Ready modules wait in a
+//!   local FIFO;
 //! * it has `n` slots for (running jobs + open requests), but at most `q = 1` active request:
 //!   when it has no active request, it broadcasts request(v, sum(w)) for its next ready
 //!   module while running jobs plus open requests number fewer than `n`;
@@ -293,6 +296,9 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             .with_context(|| format!("no cost w({m})"))
     };
 
+    // `present` is every module whose bundle is on disk; `have` only those whose whole
+    // transitive import closure is here (what Lake and a direct `lean` need before compiling).
+    let mut present: BTreeSet<String> = cfg.initial_have.clone();
     let mut have: BTreeSet<String> = cfg.initial_have.clone();
     let mut missing: BTreeMap<&str, usize> = dag
         .deps
@@ -306,7 +312,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
         .collect();
     let mut queue: VecDeque<String> = VecDeque::new();
     for (m, k) in &missing {
-        if *k == 0 && !have.contains(*m) {
+        if *k == 0 && !present.contains(*m) {
             queue.push_back((*m).to_string());
         }
     }
@@ -351,14 +357,14 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
             log(json!({"ev": "ready", "m": m, "from": from}));
             trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": 0,
                                "shared": true}));
-            queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
+            queue.extend(arrived(&m, &dag, &mut present, &mut have, &mut missing)?);
         }
 
         // 1. start a round for my next ready module if I have a free place and no active request
         let mut deferred = VecDeque::new();
         while may_open_request(open.len(), running.len(), cfg.n) {
             let Some(m) = queue.pop_front() else { break };
-            if have.contains(&m) || decided.contains_key(&m) || open.contains(&m) {
+            if present.contains(&m) || decided.contains_key(&m) || open.contains(&m) {
                 continue; // nothing to do for m here
             }
             let a = *attempt.get(&m).unwrap_or(&0);
@@ -396,7 +402,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 &mut attempt,
                 &mut decided,
                 &mut early,
-                &have,
+                &present,
                 &mut open,
                 &mut running,
                 &mut queue,
@@ -476,7 +482,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     // my one message for this round: compete if I have no active request, have
                     // a free place and hold m's imports; otherwise give up. While I wait on my
                     // own request, every other round gets a give-up.
-                    let ready = missing.get(m.as_str()) == Some(&0) && !have.contains(&m);
+                    let ready = missing.get(m.as_str()) == Some(&0) && !present.contains(&m);
                     let mine = if ready && may_open_request(open.len(), running.len(), cfg.n) {
                         Some(workload!())
                     } else {
@@ -512,7 +518,7 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     &mut attempt,
                     &mut decided,
                     &mut early,
-                    &have,
+                    &present,
                     &mut open,
                     &mut running,
                     &mut queue,
@@ -572,10 +578,10 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                     json!({"ev": "broadcast", "m": m, "bytes": b.len(), "to": reps.len(),
                            "ready": ready.len()}),
                 );
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
+                queue.extend(arrived(&m, &dag, &mut present, &mut have, &mut missing)?);
             }
             Msg::Bundle { from, m, b } => {
-                if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
+                if !dag.deps.contains_key(&m) || present.contains(&m) || running.contains_key(&m) {
                     bail!(
                         "peer {from} sent b({m:?}), which is unknown, already here, or built here"
                     );
@@ -592,10 +598,10 @@ pub fn run(cfg: Config, dag: Dag, ws: Workspace) -> Result<()> {
                 unbundle(&ws.build, &b)?;
                 log(json!({"ev": "bundle", "m": m, "from": from, "bytes": b.len()}));
                 trace.write(json!({"ev": "recv", "m": m, "from": from, "bytes": b.len()}));
-                queue.extend(arrived(&m, &dag, &mut have, &mut missing)?);
+                queue.extend(arrived(&m, &dag, &mut present, &mut have, &mut missing)?);
             }
             Msg::Ready { from, m } => {
-                if !dag.deps.contains_key(&m) || have.contains(&m) || running.contains_key(&m) {
+                if !dag.deps.contains_key(&m) || present.contains(&m) || running.contains_key(&m) {
                     bail!(
                         "peer {from} announced {m:?}, which is unknown, already here, or built here"
                     );
@@ -671,7 +677,7 @@ fn try_decide(
     attempt: &mut BTreeMap<String, u64>,
     decided: &mut BTreeMap<String, usize>,
     early: &mut BTreeMap<String, usize>,
-    have: &BTreeSet<String>,
+    present: &BTreeSet<String>,
     open: &mut BTreeSet<String>,
     running: &mut BTreeMap<String, u64>,
     queue: &mut VecDeque<String>,
@@ -704,7 +710,7 @@ fn try_decide(
                     bail!("peer {from} sent b({m}) before its round was decided, but {wn} won it");
                 }
             }
-            if wn == me && have.contains(m) {
+            if wn == me && present.contains(m) {
                 bail!("won {m}, but its bundle is already here");
             }
             log(json!({"ev": "decide", "m": m, "round": a, "winner": wn,
