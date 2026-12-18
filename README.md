@@ -86,8 +86,7 @@ The Job-based deployment recipe is in [example/](example/README.md).
 
 ## Contributing
 
-DistriLake is developed in the open, and contributions of every size are welcome — bug reports, docs, tests, tooling, and features all matter.
-This list will grow with the project; if you want to work on something not listed in the [TODO](./doc/TODO.md), that is welcome too. We also have a small place on [Zulip](https://leanprover.zulipchat.com/#narrow/channel/113488-general/topic/DistriLake.3A.20a.20distributed.20compilation.20framework/with/651273233) where we can chat.
+DistriLake is developed in the open, and contributions of every size are welcome — bug reports, docs, tests, tooling, and features all matter. We have a [TODO](./doc/TODO.md) list, which will grow with the project. If you have any idea that is not listed, that is welcome too. We also have a small place on [Zulip](https://leanprover.zulipchat.com/#narrow/channel/113488-general/topic/DistriLake.3A.20a.20distributed.20compilation.20framework/with/651273233) where we can chat.
 
 If you open up a PR, I will review it :) 
 
