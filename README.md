@@ -10,8 +10,8 @@ DistriLake is a fully peer-to-peer distributed compiler for Lean 4. Every machin
 | Total work | 78.89 T instructions | 3,859.5 T instructions |
 | Serial build (one core) | 9,886 s | 552,900 s |
 | Theoretical optimum (critical path) | 562 s | 6,351 s |
-| Measured compile time | 565 s (16 pods × 4 slots) | 7,344 s (32 pods × 8 slots) |
-| Speedup vs serial | 17.5× | 75.3× |
+| Measured compile time | 565 s (16 pods × 4 slots) | 7,396 s (32 pods × 8 slots) |
+| Speedup vs serial | 17.5× | 74.8× |
 
 **DistriLake keeps parallel efficiency high.** As compile slots are added, the measured speedup tracks the ideal line almost exactly: each new slot is filled with ready work, and the cluster converts extra capacity into proportional speedup, so parallel efficiency stays high throughout the work-limited regime. Scheduling costs little along the way: the measured curve sits on the ideal one until the theoretical lower bound takes over. On NavierStokesAndEuler:
 
@@ -83,6 +83,13 @@ Both results above come from Kubernetes deployments on Alibaba Cloud ACK: every 
 ![Timeline](doc/figures/ns-timeline.png)
 
 The Job-based deployment recipe is in [example/](example/README.md).
+
+## Contributing
+
+DistriLake is developed in the open, and contributions of every size are welcome — bug reports, docs, tests, tooling, and features all matter.
+This list will grow with the project; if you want to work on something not listed in the [TODO](./doc/TODO.md), that is welcome too. We also have a small place on [Zulip](https://leanprover.zulipchat.com/#narrow/channel/113488-general/topic/DistriLake.3A.20a.20distributed.20compilation.20framework/with/651273233) where we can chat.
+
+If you open up a PR, I will review it :) 
 
 ## License
 
